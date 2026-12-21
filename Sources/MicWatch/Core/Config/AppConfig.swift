@@ -109,8 +109,15 @@ struct AppConfig: Codable, Equatable {
     }
 
     var activeRoom: RoomConfig? {
-        guard let id = activeRoomId else { return rooms.first(where: \.enabled) }
-        return rooms.first { $0.roomId == id } ?? rooms.first(where: \.enabled)
+        if let id = activeRoomId, let room = rooms.first(where: { $0.roomId == id && $0.enabled }) {
+            return room
+        }
+        return rooms.first(where: \.enabled)
+    }
+
+    /// 选择一个仍启用的房间 ID；无可用房间时返回 nil。
+    var normalizedActiveRoomId: String? {
+        activeRoom?.roomId
     }
 
     /// 模块是否处于折叠状态
@@ -127,6 +134,17 @@ struct AppConfig: Codable, Equatable {
             copy.collapsedSections.remove(section.rawValue)
         }
         return copy
+    }
+
+    /// 合并实时字幕与麦位后的共同折叠状态。
+    var isRoomConversationCollapsed: Bool {
+        isCollapsed(.subtitles) || isCollapsed(.seats)
+    }
+
+    /// 同步写入两个旧配置键，保证升级后旧版本仍能读到一致状态。
+    func withRoomConversationCollapsed(_ collapsed: Bool) -> AppConfig {
+        withCollapsed(.subtitles, collapsed: collapsed)
+            .withCollapsed(.seats, collapsed: collapsed)
     }
 
     /// 当前是否处于免打扰时段。
@@ -182,14 +200,5 @@ extension AppConfig {
         quietPeriodEndMinute = try container.decodeIfPresent(Int.self, forKey: .quietPeriodEndMinute) ?? 1
         quietPeriodEnabled = try container.decodeIfPresent(Bool.self, forKey: .quietPeriodEnabled) ?? true
         collapsedSections = try container.decodeIfPresent(Set<String>.self, forKey: .collapsedSections) ?? []
-    }
-}
-
-extension AppConfig {
-    /// 返回一个只修改免打扰开关的副本（便于测试与调试）
-    func withQuietEnabled(_ enabled: Bool) -> AppConfig {
-        var copy = self
-        copy.quietPeriodEnabled = enabled
-        return copy
     }
 }

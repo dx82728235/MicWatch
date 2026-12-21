@@ -99,8 +99,7 @@ final class MuteDoesNotBreakDetectionTests: XCTestCase {
     func testSubtitleSnapshotProcessedRegardlessOfMute() {
         let tracker = SpeakerTracker()
         let snapshot = SubtitleSnapshot(
-            lines: [SubtitleLine(id: 1, nickname: "阿岩", body: "大家好", isLatest: true)],
-            isNewSet: true
+            lines: [SubtitleLine(id: 1, nickname: "阿岩", body: "大家好", isLatest: true)]
         )
 
         let events = tracker.process(snapshot)

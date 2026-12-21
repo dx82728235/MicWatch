@@ -256,19 +256,23 @@ enum DetectorScript {
         var matched = [];
         var walk = function (node) {
           if (node.nodeType !== 1) { return; }
-          if (parseLine(node.textContent)) { matched.push(node); }
-          for (var i = 0; i < node.children.length; i++) { walk(node.children[i]); }
+          var hasMatchedDescendant = false;
+          for (var i = 0; i < node.children.length; i++) {
+            if (walk(node.children[i])) { hasMatchedDescendant = true; }
+          }
+          // 只保留每个分支中最深的完整字幕行，避免先收集所有祖先再做 O(n²) contains 比较。
+          if (hasMatchedDescendant) { return true; }
+          if (parseLine(node.textContent)) {
+            matched.push(node);
+            return true;
+          }
+          return false;
         };
         walk(document.body);
         if (!matched.length) { return null; }
 
-        // 行 = 匹配元素中最深的一批（不包含其他匹配元素）
-        var rows = matched.filter(function (e) {
-          for (var i = 0; i < matched.length; i++) {
-            if (matched[i] !== e && e.contains(matched[i])) { return false; }
-          }
-          return true;
-        });
+        // 后序遍历只把没有匹配后代的节点加入 matched，因此这里无需再做两两祖先比较。
+        var rows = matched;
         if (!rows.length) { return null; }
 
         // 按父节点分组，取成员最多的那个父节点 = 字幕容器
@@ -294,6 +298,19 @@ enum DetectorScript {
       var rowIds = new WeakMap();
       var nextRowId = 1;
 
+      function publishEmptySubtitles() {
+        state.lastSubRows = 0;
+        if (!lastLineKeys.length) { return; }
+        lastLineKeys = [];
+        state.subtitleCount++;
+        state.seq++;
+        send('subtitles', {
+          lines: [],
+          count: 0,
+          seq: state.seq
+        });
+      }
+
       function readSubtitles() {
         var container = findSubtitleContainer();
         // 字幕容器是「抖音自己还在渲染字幕」的直接证据。
@@ -301,7 +318,7 @@ enum DetectorScript {
         // 由原生侧结合其它信号判断。
         state.lastSubFound = container ? 1 : 0;
         if (!container) {
-          state.lastSubRows = 0;
+          publishEmptySubtitles();
           return;
         }
 
@@ -315,31 +332,32 @@ enum DetectorScript {
             id: rowIds.get(el),
             nick: parsed.nick,
             body: parsed.body,
-            // 该行是否为容器中最后一行（= 正在增长的当前句）
-            isLatest: i === container.children.length - 1,
+            isLatest: false,
             text: (el.textContent || '').trim().slice(0, 300)
           });
         }
-        if (!lines.length) { return; }
+        if (!lines.length) {
+          publishEmptySubtitles();
+          return;
+        }
+
+        // 末尾 DOM 节点可能不是字幕行，最新行应从成功解析的行里选择。
+        lines[lines.length - 1].isLatest = true;
 
         state.subtitleCount++;
-        state.seq++;
         state.lastSubRows = lines.length;
 
         // 上报的 lines 就是直播间当前显示的完整字幕列表。
-        // lastLineKeys 用于让原生侧识别「这一组里有哪些是新增的」。
-        var keys = lines.map(function (l) { return l.nick + '\\u0000' + l.text; });
+        // 用 DOM 行 ID 与原生侧上一快照比较，识别新行与 ASR 修订。
+        var keys = lines.map(function (l) { return l.id + '\\u0000' + l.nick + '\\u0000' + l.text; });
         var prevKeys = lastLineKeys;
+        var unchanged = keys.length === prevKeys.length && keys.every(function (key, i) { return key === prevKeys[i]; });
+        if (unchanged) { return; }
         lastLineKeys = keys;
-
-        var isNewSet = false;
-        for (var j = 0; j < keys.length; j++) {
-          if (prevKeys.indexOf(keys[j]) === -1) { isNewSet = true; break; }
-        }
+        state.seq++;
 
         send('subtitles', {
           lines: lines,
-          isNewSet: isNewSet,
           count: lines.length,
           seq: state.seq
         });
@@ -412,12 +430,73 @@ enum DetectorScript {
         state.ready = true;
         send('ready', { url: location.href, title: document.title });
 
-        // DOM 变化 → 重读字幕容器与麦位
-        var mo = new MutationObserver(function () {
-          readSubtitles();
-          readSeats('mutation');
+        // 将一轮 DOM 变化合并为一次微任务扫描，不依赖隐藏 WebView 中可能被节流的计时器。
+        var scanScheduled = false;
+        var subtitlesDirty = false;
+        var seatsDirty = false;
+        function nodeTouchesSeat(node) {
+          if (!node) { return false; }
+          if (node.nodeType === 1) {
+            if (node.matches && node.matches('[data-e2e="mic_seat"]')) { return true; }
+            if (node.closest && node.closest('[data-e2e="mic_seat"]')) { return true; }
+            if (node.querySelector && node.querySelector('[data-e2e="mic_seat"]')) { return true; }
+          }
+          return node.parentElement && node.parentElement.closest &&
+            !!node.parentElement.closest('[data-e2e="mic_seat"]');
+        }
+        function scheduleDOMScan() {
+          if (scanScheduled) { return; }
+          scanScheduled = true;
+          queueMicrotask(function () {
+            scanScheduled = false;
+            if (subtitlesDirty) {
+              subtitlesDirty = false;
+              readSubtitles();
+            }
+            if (seatsDirty) {
+              seatsDirty = false;
+              readSeats('mutation');
+            }
+          });
+        }
+        var mo = new MutationObserver(function (records) {
+          var relevant = false;
+          for (var i = 0; i < records.length; i++) {
+            var record = records[i];
+            if (record.type === 'childList' || record.type === 'characterData') {
+              subtitlesDirty = true;
+              if (nodeTouchesSeat(record.target)) { seatsDirty = true; }
+              relevant = true;
+            }
+            if (record.type === 'attributes' && record.attributeName === 'data-e2e') {
+              subtitlesDirty = true;
+              relevant = true;
+              if (record.oldValue === 'mic_seat' || nodeTouchesSeat(record.target)) { seatsDirty = true; }
+            } else if (record.type === 'attributes' && record.attributeName === 'src' && nodeTouchesSeat(record.target)) {
+              seatsDirty = true;
+              relevant = true;
+            }
+            if (record.addedNodes) {
+              for (var ai = 0; ai < record.addedNodes.length; ai++) {
+                if (nodeTouchesSeat(record.addedNodes[ai])) { seatsDirty = true; relevant = true; }
+              }
+            }
+            if (record.removedNodes) {
+              for (var ri = 0; ri < record.removedNodes.length; ri++) {
+                if (nodeTouchesSeat(record.removedNodes[ri])) { seatsDirty = true; relevant = true; }
+              }
+            }
+          }
+          if (relevant) { scheduleDOMScan(); }
         });
-        mo.observe(document.body, { childList: true, subtree: true });
+        mo.observe(document.body, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeOldValue: true,
+          attributeFilter: ['data-e2e', 'src']
+        });
 
         readSeats('init');
         readSubtitles();

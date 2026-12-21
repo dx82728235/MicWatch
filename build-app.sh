@@ -25,11 +25,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="MicWatch"
 BUNDLE_ID="com.micwatch.app"
+APP_VERSION="${APP_VERSION:-1.1.0}"
+APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-2}"
 BUILD_DIR="$ROOT/build"
-APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
+APP_WORK="$(mktemp -d /private/tmp/micwatch-app.XXXXXXXX)"
+trap 'rm -rf "$APP_WORK"' EXIT
+APP_BUNDLE="$APP_WORK/$APP_NAME.app"
 DMG_PATH="$BUILD_DIR/$APP_NAME.dmg"
 INSTALL_DIR="/Applications"
-STAGING_DIR="$BUILD_DIR/dmg-staging"
 ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
 ICNS_PATH="$BUILD_DIR/AppIcon.icns"
 ICON_GENERATOR="$ROOT/Tools/make-appicon.swift"
@@ -77,17 +80,16 @@ else
 fi
 
 echo "==> 组装 .app bundle"
-rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+cp -X "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 # 放入图标资源
 if [ -f "$ICNS_PATH" ]; then
-    cp "$ICNS_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+    cp -X "$ICNS_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
     echo "    已复制 AppIcon.icns 到 Resources/"
 fi
 
-cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -107,9 +109,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>$APP_VERSION</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$APP_BUILD_NUMBER</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
@@ -127,11 +129,17 @@ PLIST
 echo "==> 签名（ad-hoc）"
 # ad-hoc 签名足以让本地运行的 App 正常申请通知权限。
 # 注意：每次重新编译后签名身份会变化，系统可能要求重新授权通知。
-codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null || {
-    echo "警告：签名失败，App 仍可运行但通知权限可能异常" >&2
-}
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
 
-echo "==> 完成：$APP_BUNDLE"
+# 从已验证的本地副本发布，保留同一个签名供安装包使用。
+rm -rf "$BUILD_DIR/$APP_NAME.app"
+ditto --norsrc --noextattr "$APP_BUNDLE" "$BUILD_DIR/$APP_NAME.app"
+if [ "${1:-}" != "dmg" ] && [ "${1:-}" != "release" ]; then
+    APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
+fi
+
+echo "==> 完成：$BUILD_DIR/$APP_NAME.app"
 
 # ---------------------------------------------------------------------------
 # 子命令
@@ -185,25 +193,32 @@ do_install() {
 }
 
 # 生成 DMG
-do_dmg() {
-    echo ""
+do_dmg() (
     echo "==> 生成 DMG"
-    rm -rf "$STAGING_DIR"
-    mkdir -p "$STAGING_DIR"
+    # 在独立临时目录组装，避免同步目录给应用添加 Finder 元数据。
+    local work stage volume image
+    work="$(mktemp -d /private/tmp/micwatch-dmg.XXXXXXXX)"
+    stage="$work/stage"
+    volume="$work/volume"
+    image="$work/MicWatch.dmg"
+    trap 'rm -rf "$work"' EXIT
+    mkdir "$stage" "$volume"
+    ditto --norsrc --noextattr "$APP_BUNDLE" "$stage/$APP_NAME.app"
+    ln -s /Applications "$stage/Applications"
+    codesign --verify --strict --deep "$stage/$APP_NAME.app"
 
-    # DMG 里放 app + 「应用程序」软链接，双击后拖过去即安装
-    ditto "$APP_BUNDLE" "$STAGING_DIR/$APP_NAME.app"
-    ln -s /Applications "$STAGING_DIR/Applications"
-
-    rm -f "$DMG_PATH"
-    # -srcfolder 挂载目录，-volname 卷名，-format UDZO 生成压缩只读映像
-    hdiutil create \
-        -volname "$APP_NAME" \
-        -srcfolder "$STAGING_DIR" \
-        -ov -format UDZO \
-        "$DMG_PATH" >/dev/null
-
-    rm -rf "$STAGING_DIR"
+    hdiutil create -volname "$APP_NAME" -srcfolder "$stage" -format UDZO "$image" >/dev/null
+    hdiutil verify "$image" >/dev/null
+    # 只读挂载验收，全部通过后再替换现有安装包。
+    hdiutil attach -nobrowse -readonly -mountpoint "$volume" "$image" >/dev/null
+    trap 'hdiutil detach "$volume" >/dev/null && rm -rf "$work"' EXIT
+    codesign --verify --strict --deep --verbose=2 "$volume/$APP_NAME.app"
+    test "$(readlink "$volume/Applications")" = /Applications
+    cmp "$volume/$APP_NAME.app/Contents/MacOS/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+    hdiutil detach "$volume" >/dev/null
+    trap 'rm -rf "$work"' EXIT
+    mv -f "$image" "$DMG_PATH"
+    echo "    已核对镜像内的应用签名、可执行文件和安装快捷方式"
 
     echo "    DMG：$DMG_PATH"
     echo "    大小：$(du -h "$DMG_PATH" | cut -f1)"
@@ -211,7 +226,7 @@ do_dmg() {
     echo "    双击 DMG → 把 MicWatch 拖进「应用程序」→ 即可运行。"
     echo "    注意：当前是 ad-hoc 签名，Gatekeeper 可能拦截。"
     echo "    首次打开请：右键点 App → 选「打开」→ 再点「打开」。"
-}
+)
 
 case "${1:-}" in
     open)

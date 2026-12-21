@@ -4,8 +4,8 @@ import Foundation
 ///
 /// 主键是昵称，但抖音昵称允许 emoji 和特殊符号，用户手打容易错，
 /// 所以采用三级匹配 + 头像 hash 二次校验：
-/// 1. 精确匹配（归一化后完全相同）
-/// 2. 模糊匹配（一方包含另一方，且较短一方至少 2 个字符）
+/// 1. 唯一精确匹配（归一化后完全相同）
+/// 2. 唯一模糊匹配（一方包含另一方，且较短一方至少 2 个字符）
 /// 3. 头像 hash 校验：昵称相同但头像不同 → 视为不同人，拒绝匹配
 struct TargetMatcher {
     /// 匹配结果
@@ -19,36 +19,43 @@ struct TargetMatcher {
     /// 归一化昵称：去掉空白与全角空格，转小写。
     /// 保留 emoji 与符号——它们是昵称的一部分，能区分同名用户。
     static func normalize(_ nickname: String) -> String {
-        nickname
-            .replacingOccurrences(of: "\u{3000}", with: " ")
-            .components(separatedBy: .whitespacesAndNewlines)
-            .joined()
-            .lowercased()
+        SubtitleDeduplicator.normalizeKey(nickname)
     }
 
-    /// 在给定目标列表中找出与 `nickname` 对应的人。
-    static func match(nickname: String, among targets: [TargetConfig]) -> Match? {
-        let normalized = normalize(nickname)
-        guard !normalized.isEmpty else { return nil }
+    struct Index {
+        private let exact: [String: [TargetConfig]]
+        private let normalized: [(String, TargetConfig)]
 
-        // 1. 精确匹配
-        for target in targets {
-            if normalize(target.nickname) == normalized {
+        init(_ targets: [TargetConfig]) {
+            var exact: [String: [TargetConfig]] = [:]
+            var normalized: [(String, TargetConfig)] = []
+            for target in targets {
+                let key = TargetMatcher.normalize(target.nickname)
+                guard !key.isEmpty else { continue }
+                exact[key, default: []].append(target)
+                normalized.append((key, target))
+            }
+            self.exact = exact
+            self.normalized = normalized
+        }
+
+        func match(_ nickname: String) -> Match? {
+            let key = TargetMatcher.normalize(nickname)
+            guard !key.isEmpty else { return nil }
+            if let candidates = exact[key] {
+                guard candidates.count == 1, let target = candidates.first else { return nil }
                 return Match(target: target, kind: .exact)
             }
-        }
-
-        // 2. 模糊匹配：一方包含另一方
-        for target in targets {
-            let t = normalize(target.nickname)
-            if t.isEmpty { continue }
-            let shorter = min(t.count, normalized.count)
-            if shorter >= 2 && (t.contains(normalized) || normalized.contains(t)) {
-                return Match(target: target, kind: .fuzzy)
+            var fuzzyMatch: TargetConfig?
+            for (candidate, target) in normalized {
+                if min(candidate.count, key.count) >= 2 &&
+                    (candidate.contains(key) || key.contains(candidate)) {
+                    guard fuzzyMatch == nil else { return nil }
+                    fuzzyMatch = target
+                }
             }
+            return fuzzyMatch.map { Match(target: $0, kind: .fuzzy) }
         }
-
-        return nil
     }
 
     /// 头像二次校验。

@@ -31,7 +31,8 @@ import Foundation
 /// - 某行的正文被替换成非前缀版本 → ASR 修订（不算新发言）
 /// - **容器里出现了新的一行** → 有人开始说新的一句（算新发言）
 ///
-/// 由于容器里的行会随时间滚动，行的「身份」用「昵称 + 首次出现的正文」来标识。
+/// 注入脚本用 `WeakMap` 将 DOM 节点映射为页面内稳定行 ID，正文与昵称变化不会改变行身份。
+/// 页面导航会重建这张映射，原生收到 `ready` 时必须同步清空跟踪器。
 final class SpeakerTracker {
     /// 一次发言事件
     struct SpeechEvent {
@@ -46,10 +47,11 @@ final class SpeakerTracker {
     private var nicknameByLine: [Int: String] = [:]
     /// 每个人最后一次发言的时间
     private var lastSpeechAt: [String: Date] = [:]
-    /// 每个人最后一次发言的完整正文
-    private var lastBody: [String: String] = [:]
     /// 归一化 key → 原始昵称（用于界面展示）
     private var originalNicknames: [String: String] = [:]
+    private var previousLines: [SubtitleLine]?
+    private(set) var lastSnapshotChanged = true
+    private(set) var lastActivitySpeakers: [String] = []
 
     /// 处理一次字幕快照，返回其中「新开始发言」的人。
     ///
@@ -60,25 +62,47 @@ final class SpeakerTracker {
     /// 用行 ID 而非「容器最后一行」是关键：
     /// 多个麦位可以同时说话，只看最后一行会漏掉其他人
     /// （实测目标在麦上且正在说话，却因不是最后一个说话人而始终不触发通知）。
+    func isDuplicate(_ snapshot: SubtitleSnapshot) -> Bool {
+        previousLines == snapshot.lines
+    }
+
     func process(_ snapshot: SubtitleSnapshot, at date: Date = Date()) -> [SpeechEvent] {
+        if previousLines == snapshot.lines {
+            lastSnapshotChanged = false
+            lastActivitySpeakers = []
+            return []
+        }
+        previousLines = snapshot.lines
+        lastSnapshotChanged = true
+        lastActivitySpeakers = []
+        var activityKeys = Set<String>()
         var events: [SpeechEvent] = []
         var aliveLineIDs: Set<Int> = []
 
         for line in snapshot.lines {
             aliveLineIDs.insert(line.id)
 
-            // 该行的昵称可能变（极少见），更新一下
+            let previousBody = bodyByLine[line.id]
+            let previousNickname = nicknameByLine[line.id]
             nicknameByLine[line.id] = line.nickname
 
-            if bodyByLine[line.id] == nil {
+            if previousBody == nil {
                 // 新的一行 → 这个人开始说新的一句
                 bodyByLine[line.id] = line.body
-                recordSpeech(nickname: line.nickname, body: line.body, at: date)
+                recordSpeech(nickname: line.nickname, at: date)
+                if activityKeys.insert(SubtitleDeduplicator.normalizeKey(line.nickname)).inserted {
+                    lastActivitySpeakers.append(line.nickname)
+                }
                 events.append(SpeechEvent(nickname: line.nickname, body: line.body, timestamp: date))
             } else {
                 // 已存在的行 → 同一句的增长或 ASR 修订，不是新发言
                 bodyByLine[line.id] = line.body
-                recordSpeech(nickname: line.nickname, body: line.body, at: date)
+                if previousBody != line.body || previousNickname != line.nickname {
+                    recordSpeech(nickname: line.nickname, at: date)
+                    if activityKeys.insert(SubtitleDeduplicator.normalizeKey(line.nickname)).inserted {
+                        lastActivitySpeakers.append(line.nickname)
+                    }
+                }
             }
         }
 
@@ -92,10 +116,9 @@ final class SpeakerTracker {
     }
 
     /// 记录某人最近一次发言
-    private func recordSpeech(nickname: String, body: String, at date: Date) {
+    private func recordSpeech(nickname: String, at date: Date) {
         let key = SubtitleDeduplicator.normalizeKey(nickname)
         lastSpeechAt[key] = date
-        lastBody[key] = body
         originalNicknames[key] = nickname
     }
 
@@ -118,11 +141,6 @@ final class SpeakerTracker {
             }
     }
 
-    /// 某人最后一次发言的完整正文
-    func lastBody(for nickname: String) -> String? {
-        lastBody[SubtitleDeduplicator.normalizeKey(nickname)]
-    }
-
     /// 某人当前是否正在说话（最近有发言且未超过 3 秒）
     func isSpeaking(_ nickname: String, at date: Date = Date()) -> Bool {
         guard let last = lastSpeechAt(for: nickname) else { return false }
@@ -134,8 +152,10 @@ final class SpeakerTracker {
         bodyByLine.removeAll()
         nicknameByLine.removeAll()
         lastSpeechAt.removeAll()
-        lastBody.removeAll()
         originalNicknames.removeAll()
+        previousLines = nil
+        lastSnapshotChanged = true
+        lastActivitySpeakers = []
     }
 }
 
@@ -145,12 +165,9 @@ final class SpeakerTracker {
 /// 注意：只影响比较用的 key，展示与匹配仍用原始昵称。
 enum SubtitleDeduplicator {
     static func normalizeKey(_ nickname: String) -> String {
-        nickname
-            .replacingOccurrences(of: "\u{3000}", with: " ")
-            .components(separatedBy: .whitespacesAndNewlines)
-            .joined()
-            .replacingOccurrences(of: "\u{200B}", with: "")
-            .replacingOccurrences(of: "\u{FEFF}", with: "")
-            .lowercased()
+        String(String.UnicodeScalarView(nickname.unicodeScalars.filter { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar) &&
+                scalar.value != 0x200B && scalar.value != 0xFEFF
+        })).lowercased()
     }
 }

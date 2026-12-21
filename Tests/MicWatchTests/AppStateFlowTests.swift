@@ -31,13 +31,13 @@ final class AppStateFlowTests: XCTestCase {
         XCTAssertTrue(state.isCollapsed(.seats))
 
         // 模拟重启：重新从磁盘读
-        try waitForConfigWrite()
+        waitForConfigWrite()
         let reloaded = try store.load()
         XCTAssertTrue(reloaded.isCollapsed(.seats), "折叠状态必须持久化")
 
         state.toggleCollapsed(.seats)
         XCTAssertFalse(state.isCollapsed(.seats))
-        try waitForConfigWrite()
+        waitForConfigWrite()
         XCTAssertFalse(try store.load().isCollapsed(.seats))
     }
 
@@ -76,7 +76,7 @@ final class AppStateFlowTests: XCTestCase {
         state.toggleQuietPeriod()   // 关闭
         XCTAssertFalse(state.inQuietPeriod)
         XCTAssertFalse(
-            AppConfig().withQuietEnabled(false).isInQuietPeriod(at: AppStateFlowTests.date(minute: 58)),
+            AppConfig(quietPeriodEnabled: false).isInQuietPeriod(at: AppStateFlowTests.date(minute: 58)),
             "免打扰关闭后，58 分也不应处于免打扰时段"
         )
 
@@ -108,6 +108,128 @@ final class AppStateFlowTests: XCTestCase {
         state.deleteRoom(roomId: "111111")
         XCTAssertEqual(state.rooms.count, 1)
         XCTAssertFalse(state.rooms.contains { $0.roomId == "111111" })
+    }
+
+    @MainActor
+    func testDisablingActiveRoomSwitchesToEnabledRoomOrClearsConversation() throws {
+        let (state, store, dir) = makeState()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        XCTAssertTrue(state.addRoom(roomId: "111111", title: "一号房"))
+        XCTAssertTrue(state.addRoom(roomId: "222222", title: "二号房"))
+        state.switchRoom(to: "111111")
+        XCTAssertEqual(state.roomId, "111111")
+        state.updateRoom(roomId: "111111", title: "一号房", enabled: false)
+        XCTAssertEqual(state.roomId, "222222")
+        XCTAssertEqual(state.roomTitle, "二号房")
+        XCTAssertEqual(state.activeRoom?.roomId, "222222")
+        state.switchRoom(to: "111111")
+        XCTAssertEqual(state.roomId, "222222", "不能切换到已停用的房间")
+
+        state.updateRoom(roomId: "222222", title: "二号房", enabled: false)
+        XCTAssertEqual(state.roomId, "")
+        XCTAssertEqual(state.roomTitle, "未选择房间")
+        XCTAssertEqual(state.micSeatCount, 0)
+        XCTAssertTrue(state.seats.isEmpty)
+        XCTAssertTrue(state.subtitleFeed.isEmpty)
+
+        // Deleting the old disabled selection must leave a persistable configuration.
+        state.deleteRoom(roomId: "111111")
+        waitForConfigWrite()
+        let reloaded = try store.load()
+        XCTAssertNil(reloaded.activeRoomId)
+        XCTAssertEqual(reloaded.rooms.map(\.roomId), ["222222"])
+    }
+
+    @MainActor
+    func testEmptySnapshotsClearUnifiedRoomConversation() {
+        let (state, _, dir) = makeState()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        state.refreshFeed(from: SubtitleSnapshot(
+            lines: [SubtitleLine(id: 41, nickname: "阿岩", body: "你好", isLatest: true)]
+        ))
+        state.refreshSeats([SeatSnapshot(
+            nickname: "阿岩", avatarHash: "hash", avatarURL: "", index: 0, isMasked: false
+        )])
+        XCTAssertEqual(state.subtitleFeed.count, 1)
+        XCTAssertEqual(state.seats.count, 1)
+
+        state.refreshFeed(from: SubtitleSnapshot(lines: []))
+        state.refreshSeats([])
+        XCTAssertTrue(state.subtitleFeed.isEmpty)
+        XCTAssertTrue(state.seats.isEmpty)
+
+        // A later subtitle refresh must not resurrect the previously cleared seats.
+        state.refreshFeed(from: SubtitleSnapshot(
+            lines: [SubtitleLine(id: 42, nickname: "阿岩", body: "回来", isLatest: true)]
+        ))
+        state.refreshSeats()
+        XCTAssertTrue(state.seats.isEmpty)
+    }
+
+    @MainActor
+    func testSpeakingSeatHighlightExpiresWithoutAnotherSubtitle() {
+        let (state, _, dir) = makeState()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        state.handle(.seats([SeatSnapshot(
+            nickname: "阿岩", avatarHash: "hash", avatarURL: "", index: 0, isMasked: false
+        )]))
+        state.handle(.subtitles(SubtitleSnapshot(lines: [
+            SubtitleLine(id: 1, nickname: "阿岩", body: "正在说话", isLatest: true)
+        ])))
+        XCTAssertTrue(state.seats.first?.isSpeaking == true)
+
+        state.tick(at: Date().addingTimeInterval(4))
+        XCTAssertFalse(state.seats.first?.isSpeaking == true)
+    }
+
+    @MainActor
+    func testReadyStartsANewPageScopedSubtitleIdentitySession() {
+        let (state, _, dir) = makeState()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        for sample in 0..<100 {
+            let lines = [
+                SubtitleLine(id: 1, nickname: "阿岩", body: "同一句字幕", isLatest: false),
+                SubtitleLine(id: 2, nickname: "小满", body: "第\(sample)轮字幕", isLatest: true)
+            ]
+            state.handle(.subtitles(SubtitleSnapshot(lines: lines)))
+            XCTAssertEqual(state.subtitleFeed.count, 2)
+
+            // WKWebView 注入脚本重新创建 WeakMap 后，DOM 行 ID 会从 1 重新计数。
+            state.handle(.ready)
+            XCTAssertTrue(state.subtitleFeed.isEmpty)
+            state.handle(.subtitles(SubtitleSnapshot(lines: lines)))
+            XCTAssertEqual(state.subtitleFeed.count, 2, "第\(sample)次重载应接收重用的 DOM 行 ID")
+        }
+    }
+
+    @MainActor
+    func testGrowingSubtitleRowsExtendTargetActivityWithoutRepeatNotifications() {
+        let (state, _, dir) = makeState()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertTrue(state.addRoom(roomId: "7654321", title: "字幕活动"))
+        state.switchRoom(to: "7654321")
+        XCTAssertTrue(state.addTarget(nickname: "阿岩"))
+
+        let start = Date()
+        for revision in 0..<100 {
+            let date = start.addingTimeInterval(Double(revision) * 5)
+            state.handle(.subtitles(SubtitleSnapshot(lines: [
+                SubtitleLine(id: 99, nickname: "阿岩", body: "连续发言\(revision)", isLatest: true)
+            ])), at: date)
+            state.tick(at: date.addingTimeInterval(3.5))
+        }
+
+        XCTAssertEqual(state.events.count, 1, "同一 DOM 行的正文修订不应重复通知")
+        XCTAssertTrue(state.targetStates.first?.state.isCoolingDown == true)
+        XCTAssertEqual(state.targetStates.first?.cooldownRemaining ?? -1, 116.5, accuracy: 0.01)
+
+        state.tick(at: start.addingTimeInterval(99 * 5 + 120))
+        XCTAssertEqual(state.targetStates.first?.state, .onMicSilent)
+        XCTAssertEqual(state.events.count, 1)
     }
 
     /// 关注对象增删改

@@ -104,7 +104,7 @@ final class StallDetectorTests: XCTestCase {
                 now: t0.addingTimeInterval(Double(step) * 60),
                 health: healthy(upstreamCount: 13, mediaTime: 100 + Double(step) * 60, requestCount: 13)
             )
-            if let reason { break }
+            if reason != nil { break }
         }
         XCTAssertEqual(reason, .upstreamStalled)
     }
@@ -122,7 +122,7 @@ final class StallDetectorTests: XCTestCase {
                 now: t0.addingTimeInterval(Double(step) * 10),
                 health: healthy(upstreamCount: 4, mediaTime: 100 + Double(step) * 10, requestCount: 4)
             )
-            if let reason { break }
+            if reason != nil { break }
         }
         XCTAssertEqual(reason, .upstreamStalled)
     }
@@ -194,7 +194,7 @@ final class StallDetectorTests: XCTestCase {
             var health = healthy(upstreamCount: 10 + step, mediaTime: 105)
             health.mediaPaused = true
             reason = detector.ingest(now: t0.addingTimeInterval(Double(step) * 5), health: health)
-            if let reason { break }
+            if reason != nil { break }
         }
         XCTAssertEqual(reason, .mediaPaused)
     }
@@ -208,7 +208,7 @@ final class StallDetectorTests: XCTestCase {
             var health = healthy(upstreamCount: 10 + step, mediaTime: 0)
             health.mediaPaused = true
             reason = detector.ingest(now: t0.addingTimeInterval(Double(step) * 5), health: health)
-            if let reason { break }
+            if reason != nil { break }
         }
         XCTAssertNil(reason, "从未推进过 → 不判定媒体暂停")
     }
@@ -227,7 +227,7 @@ final class StallDetectorTests: XCTestCase {
             var health = healthy(upstreamCount: 10 + step, mediaTime: 105)
             health.mediaEnded = true
             reason = detector.ingest(now: t0.addingTimeInterval(Double(step) * 5), health: health)
-            if let reason { break }
+            if reason != nil { break }
         }
         XCTAssertEqual(reason, .mediaPaused)
     }
@@ -298,7 +298,7 @@ final class StallDetectorTests: XCTestCase {
             health.hasSubtitleContainer = false
             health.subtitleRowCount = 0
             reason = detector.ingest(now: t0.addingTimeInterval(Double(step) * 5), health: health)
-            if let reason { break }
+            if reason != nil { break }
         }
         XCTAssertEqual(reason, .subtitleSilent)
     }

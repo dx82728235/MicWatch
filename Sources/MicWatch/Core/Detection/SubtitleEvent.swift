@@ -33,23 +33,12 @@ struct SubtitleLine: Equatable {
         self.isLatest = isLatest
     }
 
-    /// 用于比较两行是否为同一句（昵称 + 正文完全一致）
-    var identity: String {
-        SubtitleDeduplicator.normalizeKey(nickname) + "\u{0000}" + body
-    }
 }
 
 /// 字幕行的集合快照。
 struct SubtitleSnapshot: Equatable {
     /// 当前显示的所有字幕行，按容器中的顺序
     let lines: [SubtitleLine]
-    /// 本次快照相对于上次是否有新增行
-    let isNewSet: Bool
-
-    init(lines: [SubtitleLine], isNewSet: Bool) {
-        self.lines = lines
-        self.isNewSet = isNewSet
-    }
 
     /// 正在说话的人（容器最后一行，且该行确实有内容）
     var currentSpeaker: SubtitleLine? {
@@ -64,10 +53,6 @@ struct SubtitleSnapshot: Equatable {
 /// 2. 昵称不含句读符号与编程符号
 /// 3. 昵称不是纯数字
 enum SubtitleParser {
-    /// 昵称允许包含 emoji、特殊符号、空格，但不允许包含冒号（冒号是分隔符）。
-    /// 正文允许包含除换行外的任意字符。
-    private static let pattern = #"^([^:：\n]{1,32})[:：]\s*(\S.*)$"#
-
     /// 昵称中不允许出现的字符。
     ///
     /// 抖音 ASR 引擎会把内部数据泄漏到字幕容器的 DOM 里，实测出现过
@@ -80,16 +65,16 @@ enum SubtitleParser {
     static func parse(_ text: String) -> (nickname: String, body: String)? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 300 else { return nil }
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let separator = trimmed.firstIndex(where: { $0 == ":" || $0 == "：" }) else { return nil }
 
-        let ns = trimmed as NSString
-        guard let match = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
-              match.numberOfRanges == 3 else { return nil }
-
-        var nickname = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-        var body = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawNickname = String(trimmed[..<separator])
+        guard !rawNickname.contains("\n"), rawNickname.count <= 32 else { return nil }
+        var nickname = rawNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        var body = String(trimmed[trimmed.index(after: separator)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !nickname.isEmpty, !body.isEmpty else { return nil }
+        guard body.rangeOfCharacter(from: .newlines) == nil else { return nil }
 
         // 昵称里出现编程符号 → 是 ASR 引擎泄漏的内部数据，不是字幕
         if nickname.rangeOfCharacter(from: SubtitleParser.forbiddenInNickname) != nil { return nil }

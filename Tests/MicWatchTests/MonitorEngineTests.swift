@@ -151,9 +151,26 @@ final class MonitorEngineTests: XCTestCase {
         // 还没拿到快照，人就开口了
         _ = engine.handleSubtitle(nickname: "珑· 例外🖇️", at: base)
 
-        // 快照后到，确认他在麦上
-        let outputs = engine.handleSeats(nicknames: ["珑· 例外🖇️"], avatarHashes: [:], at: base.addingTimeInterval(2))
-        XCTAssertFalse(outputs.isEmpty, "麦位快照应产生状态变化")
+        // 快照后到，确认他仍在麦上且保留当前说话状态。
+        _ = engine.handleSeats(nicknames: ["珑· 例外🖇️"], avatarHashes: [:], at: base.addingTimeInterval(2))
+        XCTAssertEqual(engine.state(for: "珑· 例外🖇️"), .speaking)
+    }
+
+    func testSubtitleRevisionDuringCooldownPreservesCooldownOnSeatRefresh() {
+        let engine = makeEngine(cooldown: 120)
+        let base = Date(timeIntervalSince1970: 1_000)
+        _ = engine.handleSeats(nicknames: ["珑· 例外🖇️"], at: base)
+        _ = engine.handleSubtitle(nickname: "珑· 例外🖇️", at: base.addingTimeInterval(1))
+        _ = engine.tick(at: base.addingTimeInterval(4))
+        XCTAssertTrue(engine.state(for: "珑· 例外🖇️").isCoolingDown)
+
+        _ = engine.observeSpeechActivity(nickname: "珑· 例外🖇️", at: base.addingTimeInterval(10))
+        XCTAssertTrue(engine.state(for: "珑· 例外🖇️").isCoolingDown)
+        XCTAssertEqual(engine.cooldownRemaining(for: "珑· 例外🖇️", at: base.addingTimeInterval(10)), 120)
+
+        _ = engine.handleSeats(nicknames: ["珑· 例外🖇️"], at: base.addingTimeInterval(11))
+        XCTAssertTrue(engine.state(for: "珑· 例外🖇️").isCoolingDown)
+        XCTAssertEqual(engine.cooldownRemaining(for: "珑· 例外🖇️", at: base.addingTimeInterval(11)), 119)
     }
 
     func testLeavingMicSetsStateOffMic() {

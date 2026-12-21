@@ -76,9 +76,9 @@ final class AppState: ObservableObject {
         let id: Int
         let nickname: String
         let body: String
+        let isCurrent: Bool
         /// 是否为被监听目标（决定是否高亮）
         let isTarget: Bool
-        let timestamp: Date
     }
 
     /// 目标状态条目
@@ -120,6 +120,8 @@ final class AppState: ObservableObject {
     private var eventDismissTask: Task<Void, Never>?
     /// 上一次麦位快照，用于在字幕更新时刷新「正在说话」高亮
     private var lastSeatSnapshots: [SeatSnapshot] = []
+    private var lastSubtitleSnapshot: SubtitleSnapshot?
+    private var targetKeySet: Set<String> = []
     /// 是否已启动，防止重复启动
     private var hasStarted = false
     /// 上一次写心跳日志的时刻。心跳每 5 秒一条，全量落盘会把排查时间线冲掉。
@@ -160,6 +162,10 @@ final class AppState: ObservableObject {
 
         do {
             config = try configStore.load()
+            if config.activeRoomId != config.normalizedActiveRoomId {
+                config.activeRoomId = config.normalizedActiveRoomId
+                persistConfig()
+            }
             Log.shared.info("app.config.loaded", ["rooms": config.rooms.count])
         } catch {
             Log.shared.error("app.config.loadFailed", ["error": "\(error)"])
@@ -212,8 +218,19 @@ final class AppState: ObservableObject {
 
     private func connectActiveRoom() {
         guard let room = config.activeRoom else {
+            monitor.stop()
             roomTitle = "未选择房间"
+            roomId = ""
             connectionState = .idle
+            micSeatCount = 0
+            subtitleFeed = []
+            seats = []
+            lastSeatSnapshots = []
+            lastSubtitleSnapshot = nil
+            targetKeySet = []
+            targetStates = []
+            engine.reset(targets: [])
+            speakerTracker.reset()
             return
         }
 
@@ -222,7 +239,10 @@ final class AppState: ObservableObject {
         connectionState = .loading
 
         engine.reset(targets: room.targets)
+        targetKeySet = Set(room.targets.map { TargetMatcher.normalize($0.nickname) })
         speakerTracker.reset()
+        lastSubtitleSnapshot = nil
+        micSeatCount = 0
         subtitleFeed.removeAll()
         seats.removeAll()
         lastSeatSnapshots.removeAll()
@@ -231,7 +251,11 @@ final class AppState: ObservableObject {
         }
         subtitleAvailable = true
 
-        monitor.start(url: room.pageURL)
+        // 未启动的状态对象供测试和编辑界面使用，不应创建 WebView 或发起网络请求。
+        if hasStarted {
+            monitor.stop()
+            monitor.start(url: room.pageURL)
+        }
         Log.shared.info("app.room.connect", ["roomId": room.roomId])
     }
 
@@ -254,10 +278,15 @@ final class AppState: ObservableObject {
 
     // MARK: - 事件处理
 
-    private func handle(_ event: RoomMonitor.Event) {
+    func handle(_ event: RoomMonitor.Event, at date: Date = Date()) {
         switch event {
         case .ready:
             connectionState = .connected
+            // 注入脚本的行 ID 只在当前页面内唯一；WKWebView 重载后会重新从 1 开始。
+            speakerTracker.reset()
+            lastSubtitleSnapshot = nil
+            subtitleFeed = []
+            refreshSeats(at: date)
 
         case .failed(let reason):
             connectionState = .disconnected(reason: reason)
@@ -265,45 +294,52 @@ final class AppState: ObservableObject {
         case .heartbeat(let seq):
             // 心跳每 5 秒一条，全量落盘会让日志涨一个数量级。
             // 这里按 30 秒聚合一次，保住时间线又不淹没排查信息。
-            let now = Date()
+            let now = date
             if now.timeIntervalSince(lastHeartbeatLogAt) >= 30 {
                 lastHeartbeatLogAt = now
                 Log.shared.debug("app.heartbeat", ["rawSeq": seq, "feedCount": subtitleFeed.count])
             }
 
         case .seats(let seatSnapshots):
-            micSeatCount = seatSnapshots.count
+            if micSeatCount != seatSnapshots.count { micSeatCount = seatSnapshots.count }
             var hashes: [String: String] = [:]
             for seat in seatSnapshots where !seat.avatarHash.isEmpty {
                 hashes[seat.nickname] = seat.avatarHash
             }
             let outputs = engine.handleSeats(
                 nicknames: seatSnapshots.map(\.nickname),
-                avatarHashes: hashes
+                avatarHashes: hashes,
+                at: date
             )
-            apply(outputs)
-            refreshSeats(seatSnapshots)
+            apply(outputs, at: date)
+            refreshSeats(seatSnapshots, at: date)
             // 只记计数与匹配结果，不记昵称内容
+            let seatKeys = Set(seatSnapshots.lazy.map { TargetMatcher.normalize($0.nickname) })
             Log.shared.debug("app.seats", [
                 "count": seatSnapshots.count,
-                "targetOnMic": currentTargets.filter { target in
-                    seatSnapshots.contains { SubtitleDeduplicator.normalizeKey($0.nickname) == SubtitleDeduplicator.normalizeKey(target.nickname) }
-                }.count
+                "targetOnMic": targetKeySet.intersection(seatKeys).count
             ])
 
         case .subtitles(let snapshot):
+            guard !speakerTracker.isDuplicate(snapshot) else { return }
+            lastSubtitleSnapshot = snapshot
             // 实时字幕流：直接用容器里的完整行，与直播间显示一致
             refreshFeed(from: snapshot)
 
             // 判定谁「开始说话了」
-            let speeches = speakerTracker.process(snapshot)
+            let speeches = speakerTracker.process(snapshot, at: date)
             for speech in speeches {
-                apply(engine.handleSubtitle(nickname: speech.nickname))
+                apply(engine.handleSubtitle(nickname: speech.nickname, at: date), at: date)
+            }
+            // 字幕变化即证明 ASR 通道仍工作，即使这只是已有行的增长或修订。
+            apply(engine.observeSubtitleSnapshot(at: date), at: date)
+            let newSpeechKeys = Set(speeches.map { TargetMatcher.normalize($0.nickname) })
+            for nickname in speakerTracker.lastActivitySpeakers
+            where !newSpeechKeys.contains(TargetMatcher.normalize(nickname)) {
+                apply(engine.observeSpeechActivity(nickname: nickname, at: date), at: date)
             }
             if !speeches.isEmpty {
-                let hit = currentTargets.contains {
-                    SubtitleDeduplicator.normalizeKey($0.nickname) == SubtitleDeduplicator.normalizeKey(speeches[0].nickname)
-                }
+                let hit = targetKeySet.contains(TargetMatcher.normalize(speeches[0].nickname))
                 Log.shared.debug("app.speech", [
                     "matched": hit,
                     "count": speeches.count,
@@ -321,48 +357,43 @@ final class AppState: ObservableObject {
                     }
                 ])
             }
-            refreshSeats()
+            if speakerTracker.lastSnapshotChanged { refreshSeats(at: date) }
         }
     }
 
     /// 用字幕快照刷新实时字幕流。
     ///
     /// 展示的是**容器里的完整行**，与直播间所见一致。
-    private func refreshFeed(from snapshot: SubtitleSnapshot) {
+    func refreshFeed(from snapshot: SubtitleSnapshot) {
         let lines = snapshot.lines
-        guard !lines.isEmpty else { return }
+        let currentLineID = snapshot.currentSpeaker?.id
 
         var entries: [FeedEntry] = []
-        // 取最后 4 行，新的在上
+        // 保留最近 4 行的原始顺序，最新一行在末尾。
         for line in lines.suffix(4) {
-            let isTarget = currentTargets.contains {
-                SubtitleDeduplicator.normalizeKey($0.nickname) == SubtitleDeduplicator.normalizeKey(line.nickname)
-            }
+            let isTarget = targetKeySet.contains(TargetMatcher.normalize(line.nickname))
             entries.append(FeedEntry(
-                // ID 用「昵称 + 正文」的内容哈希，保证同一行在多次刷新间 ID 稳定，
-                // 否则 SwiftUI 会认为是新条目，导致列表闪烁与滚动跳动。
-                id: line.identity.hashValue,
+                // DOM 行 ID 在正文增长和 ASR 修订时保持稳定。
+                id: line.id,
                 nickname: line.nickname,
                 body: line.body,
-                isTarget: isTarget,
-                timestamp: Date()
+                isCurrent: line.id == currentLineID,
+                isTarget: isTarget
             ))
         }
+        guard entries != subtitleFeed else { return }
         subtitleFeed = entries
     }
 
     /// 刷新麦位网格数据。
-    private func refreshSeats(_ snapshots: [SeatSnapshot]? = nil) {
+    func refreshSeats(_ snapshots: [SeatSnapshot]? = nil, at date: Date = Date()) {
         let source = snapshots ?? lastSeatSnapshots
-        guard !source.isEmpty else { return }
-        lastSeatSnapshots = source
+        if let snapshots { lastSeatSnapshots = snapshots }
 
         // 正在说话的人可能有多个（多人可同时开口），用集合而不是单个人。
-        let speakingKeys = Set(speakerTracker.recentSpeakers(at: Date()).map {
-            SubtitleDeduplicator.normalizeKey($0)
-        })
-        seats = source.map { seat in
-            let key = SubtitleDeduplicator.normalizeKey(seat.nickname)
+        let speakingKeys = Set(speakerTracker.recentSpeakers(at: date).map(TargetMatcher.normalize))
+        let updatedSeats = source.map { seat in
+            let key = TargetMatcher.normalize(seat.nickname)
             return SeatInfo(
                 // ID 必须全局唯一：ForEach 的 ID 重复会导致 SwiftUI 视图错乱
                 // （表现为展开/折叠区块时偶尔卡住）。
@@ -373,33 +404,33 @@ final class AppState: ObservableObject {
                 avatarURL: seat.avatarURL,
                 index: seat.index,
                 isSpeaking: !seat.isMasked && speakingKeys.contains(key),
-                isFollowed: !seat.isMasked && currentTargets.contains {
-                    SubtitleDeduplicator.normalizeKey($0.nickname) == key
-                },
+                isFollowed: !seat.isMasked && targetKeySet.contains(key),
                 isMasked: seat.isMasked
             )
         }
+        guard updatedSeats != seats else { return }
+        seats = updatedSeats
     }
 
-    private func apply(_ outputs: [MonitorEngine.Output]) {
+    private func apply(_ outputs: [MonitorEngine.Output], at date: Date = Date()) {
         for output in outputs {
             switch output {
             case .notify(let targetNickname):
                 sendNotification(for: targetNickname, unverified: false)
-                appendEvent(nickname: targetNickname, unverified: false)
-                refreshTargetStates()
+                appendEvent(nickname: targetNickname, unverified: false, at: date)
+                refreshTargetStates(at: date)
 
             case .onMicOnly(let targetNickname):
                 sendNotification(for: targetNickname, unverified: true)
-                appendEvent(nickname: targetNickname, unverified: true)
-                refreshTargetStates()
+                appendEvent(nickname: targetNickname, unverified: true, at: date)
+                refreshTargetStates(at: date)
 
             case .stateChanged:
-                refreshTargetStates()
+                refreshTargetStates(at: date)
 
             case .subtitleAvailabilityChanged(let available):
                 subtitleAvailable = available
-                refreshTargetStates()
+                refreshTargetStates(at: date)
 
             case .avatarLearned(let targetNickname, _):
                 // 不自动写入配置。
@@ -426,10 +457,10 @@ final class AppState: ObservableObject {
         )
     }
 
-    private func appendEvent(nickname: String, unverified: Bool) {
+    private func appendEvent(nickname: String, unverified: Bool, at date: Date) {
         eventSeq += 1
         events.insert(
-            TriggerEvent(id: eventSeq, nickname: nickname, timestamp: Date(), unverified: unverified),
+            TriggerEvent(id: eventSeq, nickname: nickname, timestamp: date, unverified: unverified),
             at: 0
         )
         if events.count > 5 {
@@ -437,15 +468,25 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func refreshTargetStates() {
-        targetStates = currentTargets.map { target in
+    private func refreshTargetStates(at date: Date = Date()) {
+        let updated = currentTargets.map { target in
             TargetStateEntry(
                 id: target.nickname,
                 nickname: target.nickname,
                 state: engine.state(for: target.nickname),
-                cooldownRemaining: engine.cooldownRemaining(for: target.nickname)
+                cooldownRemaining: engine.cooldownRemaining(for: target.nickname, at: date)
             )
         }
+        guard updated != targetStates else { return }
+        targetStates = updated
+    }
+
+    private func updateCurrentTargets(_ targets: [TargetConfig]) {
+        targetKeySet = Set(targets.map { TargetMatcher.normalize($0.nickname) })
+        engine.updateTargets(targets)
+        refreshTargetStates()
+        if let lastSubtitleSnapshot { refreshFeed(from: lastSubtitleSnapshot) }
+        refreshSeats()
     }
 
     // MARK: - 定时推进
@@ -459,19 +500,23 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func tick() {
-        let outputs = engine.tick()
+    func tick(at date: Date = Date()) {
+        let outputs = engine.tick(at: date)
         if !outputs.isEmpty {
-            apply(outputs)
+            apply(outputs, at: date)
         }
         // 免打扰时段是按分钟变化的，需要定时刷新状态
-        let quiet = config.isInQuietPeriod()
+        let quiet = config.isInQuietPeriod(at: date)
         if quiet != inQuietPeriod {
             inQuietPeriod = quiet
         }
         // 冷却倒计时需要秒级刷新 UI
         if engine.targets.contains(where: { engine.cooldownRemaining(for: $0.nickname) > 0 }) {
-            refreshTargetStates()
+            refreshTargetStates(at: date)
+        }
+        // 没有新字幕时也要在 3 秒窗口结束后撤销麦位高亮。
+        if seats.contains(where: \.isSpeaking) {
+            refreshSeats(at: date)
         }
     }
 
@@ -519,6 +564,17 @@ final class AppState: ObservableObject {
         persistConfig()
     }
 
+    /// 合并「实时字幕」与「麦上的人」后的共同折叠状态。
+    var isRoomConversationCollapsed: Bool {
+        config.isRoomConversationCollapsed
+    }
+
+    func toggleRoomConversationCollapsed() {
+        let collapsed = !isRoomConversationCollapsed
+        config = config.withRoomConversationCollapsed(collapsed)
+        persistConfig()
+    }
+
     // MARK: - 直播间增删改
 
     /// 添加直播间。roomId 支持房间号或完整链接。
@@ -526,17 +582,25 @@ final class AppState: ObservableObject {
     func addRoom(roomId rawInput: String, title: String) -> Bool {
         guard let roomId = RoomMonitor.normalizeRoomId(rawInput) else { return false }
         guard !config.rooms.contains(where: { $0.roomId == roomId }) else { return false }
+        let hadActiveRoom = config.activeRoom != nil
+        let previousActiveRoomId = config.activeRoom?.roomId
         let room = RoomConfig(roomId: roomId, title: title.isEmpty ? roomId : title, targets: [])
         config.rooms.append(room)
-        if config.activeRoomId == nil {
-            config.activeRoomId = roomId
+        if config.activeRoomId == nil || !config.rooms.contains(where: {
+            $0.roomId == config.activeRoomId && $0.enabled
+        }) {
+            config.activeRoomId = previousActiveRoomId ?? roomId
         }
         persistConfig()
+        if !hadActiveRoom && hasStarted {
+            connectActiveRoom()
+        }
         return true
     }
 
     /// 修改直播间
     func updateRoom(roomId: String, title: String, enabled: Bool) {
+        let previousActiveRoomId = config.activeRoom?.roomId
         config.rooms = config.rooms.map { room in
             guard room.roomId == roomId else { return room }
             var updated = room
@@ -544,30 +608,32 @@ final class AppState: ObservableObject {
             updated.enabled = enabled
             return updated
         }
+        config.activeRoomId = config.normalizedActiveRoomId
         persistConfig()
-        if roomId == config.activeRoomId {
+        let updatedActiveRoomId = config.activeRoom?.roomId
+        if updatedActiveRoomId != previousActiveRoomId || self.roomId == roomId && !enabled {
+            connectActiveRoom()
+        } else if updatedActiveRoomId == roomId {
+            roomTitle = config.activeRoom?.title ?? roomTitle
             refreshTargetStates()
         }
     }
 
     /// 删除直播间。删除当前房间时自动切到下一个。
     func deleteRoom(roomId: String) {
+        let wasActive = config.activeRoom?.roomId == roomId || self.roomId == roomId
         config.rooms.removeAll { $0.roomId == roomId }
-        if config.activeRoomId == roomId {
-            config.activeRoomId = config.rooms.first?.roomId
-        }
+        config.activeRoomId = config.normalizedActiveRoomId
         persistConfig()
-        if config.activeRoomId == roomId || config.activeRoom == nil {
-            connectActiveRoom()
-        } else {
-            // 切换到新房间
+        if wasActive {
             connectActiveRoom()
         }
     }
 
     /// 切换直播间
     func switchRoom(to roomId: String) {
-        guard roomId != self.roomId else { return }
+        guard roomId != self.roomId,
+              config.rooms.contains(where: { $0.roomId == roomId && $0.enabled }) else { return }
         config.activeRoomId = roomId
         persistConfig()
         connectActiveRoom()
@@ -581,15 +647,14 @@ final class AppState: ObservableObject {
         let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         guard var room = config.activeRoom else { return false }
-        guard !room.targets.contains(where: { $0.nickname == trimmed }) else { return false }
+        let key = TargetMatcher.normalize(trimmed)
+        guard !room.targets.contains(where: { TargetMatcher.normalize($0.nickname) == key }) else { return false }
 
         room.targets.append(TargetConfig(nickname: trimmed, note: note))
         config.rooms = config.rooms.map { $0.roomId == room.roomId ? room : $0 }
         persistConfig()
 
-        engine.updateTargets(room.targets)
-        refreshTargetStates()
-        refreshSeats()
+        updateCurrentTargets(room.targets)
         Log.shared.info("app.target.added")
         return true
     }
@@ -599,20 +664,25 @@ final class AppState: ObservableObject {
         guard var room = config.activeRoom else { return }
         let trimmed = newNickname.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard room.targets.contains(where: { $0.nickname == oldNickname }) else { return }
+        let newKey = TargetMatcher.normalize(trimmed)
+        guard !room.targets.contains(where: {
+            $0.nickname != oldNickname && TargetMatcher.normalize($0.nickname) == newKey
+        }) else { return }
         room.targets = room.targets.map { target in
             guard target.nickname == oldNickname else { return target }
             var updated = target
             updated.nickname = trimmed
             updated.note = note
-            // 改名后原头像 hash 已不可靠，清掉重新学
-            updated.avatarHash = nil
+            if TargetMatcher.normalize(oldNickname) != newKey {
+                updated.avatarHash = nil
+            }
             return updated
         }
         config.rooms = config.rooms.map { $0.roomId == room.roomId ? room : $0 }
         persistConfig()
 
-        engine.updateTargets(room.targets)
-        refreshTargetStates()
+        updateCurrentTargets(room.targets)
     }
 
     /// 删除关注对象
@@ -622,9 +692,7 @@ final class AppState: ObservableObject {
         config.rooms = config.rooms.map { $0.roomId == room.roomId ? room : $0 }
         persistConfig()
 
-        engine.updateTargets(room.targets)
-        refreshTargetStates()
-        refreshSeats()
+        updateCurrentTargets(room.targets)
         Log.shared.info("app.target.removed")
     }
 

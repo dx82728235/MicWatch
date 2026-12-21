@@ -9,7 +9,7 @@ final class SpeakerTrackerTests: XCTestCase {
 
     /// 构造一个快照：最后一行是 isLatest。
     /// 行 ID 按序号分配，模拟注入脚本用 WeakMap 给 DOM 节点分配的稳定身份。
-    private func snapshot(_ lines: [(nick: String, body: String)], isNewSet: Bool = false) -> SubtitleSnapshot {
+    private func snapshot(_ lines: [(nick: String, body: String)]) -> SubtitleSnapshot {
         SubtitleSnapshot(
             lines: lines.enumerated().map { index, line in
                 SubtitleLine(
@@ -18,8 +18,7 @@ final class SpeakerTrackerTests: XCTestCase {
                     body: line.body,
                     isLatest: index == lines.count - 1
                 )
-            },
-            isNewSet: isNewSet
+            }
         )
     }
 
@@ -27,7 +26,7 @@ final class SpeakerTrackerTests: XCTestCase {
     ///
     /// 用于模拟「同一行在多次快照中保持同一 ID」的真实情况：
     /// 行 ID 稳定是判定「同一句话在增长」的唯一依据。
-    private func snapshot(_ lines: [(id: Int, nick: String, body: String)], isNewSet: Bool = false) -> SubtitleSnapshot {
+    private func snapshot(_ lines: [(id: Int, nick: String, body: String)]) -> SubtitleSnapshot {
         SubtitleSnapshot(
             lines: lines.enumerated().map { index, line in
                 SubtitleLine(
@@ -36,8 +35,7 @@ final class SpeakerTrackerTests: XCTestCase {
                     body: line.body,
                     isLatest: index == lines.count - 1
                 )
-            },
-            isNewSet: isNewSet
+            }
         )
     }
 
@@ -55,6 +53,28 @@ final class SpeakerTrackerTests: XCTestCase {
         // 同一行 ID，正文增长 → 同一句 → 不是新发言
         let events = tracker.process(snapshot([(id: 1, nick: "阿岩", body: "你好啊")]))
         XCTAssertTrue(events.isEmpty, "同一句的增长不应算新发言")
+    }
+
+    func testUnchangedSnapshotDoesNotExtendSpeakingWindow() {
+        let tracker = SpeakerTracker()
+        let start = Date(timeIntervalSince1970: 1_000)
+        let line = snapshot([(id: 7, nick: "阿岩", body: "停顿中的字幕")])
+        _ = tracker.process(line, at: start)
+
+        XCTAssertTrue(tracker.process(line, at: start.addingTimeInterval(2)).isEmpty)
+        XCTAssertEqual(tracker.lastSpeechAt(for: "阿岩"), start)
+        XCTAssertFalse(tracker.isSpeaking("阿岩", at: start.addingTimeInterval(4)))
+    }
+
+    func testChangedTextRefreshesSpeakingWindowWithoutNewEvent() {
+        let tracker = SpeakerTracker()
+        let start = Date(timeIntervalSince1970: 1_000)
+        _ = tracker.process(snapshot([(id: 7, nick: "阿岩", body: "正在说")]), at: start)
+
+        let changed = snapshot([(id: 7, nick: "阿岩", body: "正在说话")])
+        XCTAssertTrue(tracker.process(changed, at: start.addingTimeInterval(4)).isEmpty)
+        XCTAssertEqual(tracker.lastSpeechAt(for: "阿岩"), start.addingTimeInterval(4))
+        XCTAssertTrue(tracker.isSpeaking("阿岩", at: start.addingTimeInterval(6)))
     }
 
     func testDifferentSpeakerNewRowTriggersNewSpeech() {
@@ -110,7 +130,7 @@ final class SpeakerTrackerTests: XCTestCase {
         _ = tracker.process(snapshot([(id: 1, nick: "阿岩", body: "第一句")]))
         // 容器里多了一行（新 ID = 2）
         let events = tracker.process(
-            snapshot([(id: 1, nick: "阿岩", body: "第一句"), (id: 2, nick: "阿岩", body: "第二句")], isNewSet: true)
+            snapshot([(id: 1, nick: "阿岩", body: "第一句"), (id: 2, nick: "阿岩", body: "第二句")])
         )
         XCTAssertEqual(events.count, 1, "容器新增一行应算一次新发言")
     }
@@ -147,10 +167,12 @@ final class SpeakerTrackerTests: XCTestCase {
 
     func testResetClearsState() {
         let tracker = SpeakerTracker()
-        _ = tracker.process(snapshot([(id: 1, nick: "阿岩", body: "你好")]))
+        let original = snapshot([(id: 1, nick: "阿岩", body: "你好")])
+        XCTAssertEqual(tracker.process(original).count, 1)
         tracker.reset()
         XCTAssertFalse(tracker.isSpeaking("阿岩"))
         XCTAssertNil(tracker.lastSpeechAt(for: "阿岩"))
+        XCTAssertEqual(tracker.process(original).count, 1, "新页面可重用旧 DOM 行 ID")
     }
 
     /// 真实房间抓到的样本：整句带标点，昵称带 emoji
@@ -253,6 +275,12 @@ final class RoomIdParsingTests: XCTestCase {
         XCTAssertNil(RoomMonitor.normalizeRoomId(""))
         XCTAssertNil(RoomMonitor.normalizeRoomId("   "))
         XCTAssertNil(RoomMonitor.normalizeRoomId("https://example.com/abc"))
+    }
+
+    func testRejectsLookalikeDomainsAndNonWebSchemes() {
+        XCTAssertNil(RoomMonitor.normalizeRoomId("https://evil-douyin.com/123456"))
+        XCTAssertNil(RoomMonitor.normalizeRoomId("https://live.douyin.com.evil.example/123456"))
+        XCTAssertNil(RoomMonitor.normalizeRoomId("file://live.douyin.com/123456"))
     }
 
     func testWhitespaceTrimmed() {

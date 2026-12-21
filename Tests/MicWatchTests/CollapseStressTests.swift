@@ -81,4 +81,16 @@ final class CollapseStressTests: XCTestCase {
                            "第 \(i + 1) 次切换后的状态不一致")
         }
     }
+
+    @MainActor
+    func testMergedRoomSectionKeepsLegacyCollapseKeysInSync() {
+        let (state, dir) = makeState()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        for _ in 0..<257 {
+            state.toggleRoomConversationCollapsed()
+            XCTAssertEqual(state.isCollapsed(.subtitles), state.isCollapsed(.seats))
+            XCTAssertEqual(state.isRoomConversationCollapsed, state.isCollapsed(.seats))
+        }
+    }
 }

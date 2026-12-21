@@ -3,7 +3,7 @@ import AppKit
 
 /// 主面板（DESIGN-UI.md §3）。
 ///
-/// 结构：房间头 → 状态横幅 → 四个可折叠区块（实时字幕 / 麦上的人 / 我的关注 / 事件）→ 底部按钮行。
+/// 结构：房间头 → 状态横幅 → 三个可折叠区块 → 底部按钮行。
 struct MenuPanelView: View {
     @EnvironmentObject private var state: AppState
 
@@ -80,29 +80,20 @@ struct MenuPanelView: View {
         .frame(maxHeight: maxHeight)
     }
 
-    /// 四个折叠区块。
+    /// 三个折叠区块。
     ///
     /// 单独抽出来是因为 SwiftUI 的 `ViewBuilder.buildBlock` 最多只支持 10 个子视图，
     /// 全部平铺在 `mainContent` 的 VStack 里会超出上限而编译失败。
     @ViewBuilder
     private var contentSections: some View {
         CollapsibleSection(
-            title: "实时字幕",
-            count: state.subtitleFeed.isEmpty ? nil : "\(state.subtitleFeed.count)",
-            isCollapsed: state.isCollapsed(.subtitles),
-            onToggle: { state.toggleCollapsed(.subtitles) }
-        ) {
-            SubtitleFeedView()
-        }
-        Divider().opacity(0.6)
-
-        CollapsibleSection(
             title: "麦上的人",
             count: "\(state.micSeatCount)",
-            isCollapsed: state.isCollapsed(.seats),
-            onToggle: { state.toggleCollapsed(.seats) }
+            isCollapsed: state.isRoomConversationCollapsed,
+            onToggle: { state.toggleRoomConversationCollapsed() }
         ) {
-            SeatGridView(seats: state.seats)
+            RoomConversationView(seats: state.seats, entries: state.subtitleFeed,
+                                 available: state.subtitleAvailable)
         }
         Divider().opacity(0.6)
 
@@ -184,61 +175,6 @@ struct RoomHeaderView: View {
         case .disconnected: return Theme.Palette.warning
         case .idle: return .secondary
         }
-    }
-}
-
-// MARK: - ② 实时字幕流
-
-struct SubtitleFeedView: View {
-    @EnvironmentObject private var state: AppState
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("正在发生的对话")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(Theme.Palette.danger)
-                        .frame(width: 5, height: 5)
-                    Text("实时")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if state.subtitleFeed.isEmpty {
-                Text(state.subtitleAvailable ? "暂无对话" : "字幕暂时没有内容")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 6)
-            } else {
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(state.subtitleFeed) { entry in
-                        HStack(alignment: .top, spacing: 0) {
-                            Text("\(entry.nickname)：")
-                                .font(.system(size: 13, weight: entry.isTarget ? .medium : .regular))
-                                .foregroundStyle(entry.isTarget ? Theme.Palette.danger : .secondary)
-                            Text(entry.body)
-                                .font(.system(size: 13, weight: entry.isTarget ? .medium : .regular))
-                                .foregroundStyle(entry.isTarget ? .primary : .secondary)
-                                .lineLimit(3)
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.leading, 10)
-                .overlay(alignment: .leading) {
-                    Rectangle()
-                        .fill(Color.secondary.opacity(0.25))
-                        .frame(width: 2)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 9)
     }
 }
 

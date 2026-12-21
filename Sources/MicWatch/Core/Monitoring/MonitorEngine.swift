@@ -26,6 +26,7 @@ enum TargetState: Equatable {
 /// - 满 N 秒无输出 → 冷却解除，下次他再说话重新通知
 /// - 他下麦 → 立即清零，下次上麦说话必通知
 final class MonitorEngine {
+    private let speakingWindow: TimeInterval = 3
     /// 冷却时长（秒）
     var cooldownSeconds: TimeInterval = 120
     /// 是否允许降级模式
@@ -36,6 +37,7 @@ final class MonitorEngine {
 
     /// 配置中的目标列表
     private(set) var targets: [TargetConfig] = []
+    private var targetIndex = TargetMatcher.Index([])
     /// 目标昵称 → 状态
     private(set) var states: [String: TargetState] = [:]
     /// 目标昵称 → 最后一次出声时间（用于冷却）
@@ -62,7 +64,6 @@ final class MonitorEngine {
 
     /// 字幕可用性
     private var lastSubtitleAt: Date?
-    private var subtitleEverAvailable = false
     /// 降级模式是否生效
     private(set) var isDegraded = false
 
@@ -85,6 +86,7 @@ final class MonitorEngine {
     /// 重置为新的房间监听
     func reset(targets newTargets: [TargetConfig]) {
         targets = newTargets
+        targetIndex = TargetMatcher.Index(newTargets)
         states.removeAll()
         lastSpeechAt.removeAll()
         seatAvatarHash.removeAll()
@@ -93,7 +95,6 @@ final class MonitorEngine {
         lastSeenOnMicAt.removeAll()
         degradedNotifiedTargets.removeAll()
         lastSubtitleAt = nil
-        subtitleEverAvailable = false
         isDegraded = false
         learnedAvatarHash.removeAll()
         for target in newTargets {
@@ -116,6 +117,7 @@ final class MonitorEngine {
             degradedNotifiedTargets.remove(nickname)
         }
         targets = newTargets
+        targetIndex = TargetMatcher.Index(newTargets)
         for target in newTargets where states[target.nickname] == nil {
             states[target.nickname] = .offMic
             if let hash = target.avatarHash, !hash.isEmpty {
@@ -125,6 +127,61 @@ final class MonitorEngine {
     }
 
     // MARK: - 事件处理
+
+    /// 任何新的字幕快照都是字幕管道活跃的证据，即使它只是现有行的 ASR 修订。
+    @discardableResult
+    func observeSubtitleSnapshot(at date: Date = Date()) -> [Output] {
+        lastSubtitleAt = date
+        guard isDegraded else { return [] }
+
+        isDegraded = false
+        var outputs: [Output] = [.subtitleAvailabilityChanged(available: true)]
+        for target in targets where states[target.nickname] == .onMicUnverified {
+            let state: TargetState
+            if onMicTargets.contains(target.nickname),
+               let lastSpeech = lastSpeechAt[target.nickname],
+               max(0, date.timeIntervalSince(lastSpeech)) < cooldownSeconds {
+                state = .coolingDown(remaining: cooldownSeconds - max(0, date.timeIntervalSince(lastSpeech)))
+            } else {
+                state = onMicTargets.contains(target.nickname) ? .onMicSilent : .offMic
+            }
+            states[target.nickname] = state
+            outputs.append(.stateChanged(targetNickname: target.nickname, state: state))
+        }
+        return outputs
+    }
+
+    /// 更新已通知目标的说话活动时间，不产生新的通知。
+    @discardableResult
+    func observeSpeechActivity(nickname: String, at date: Date = Date()) -> [Output] {
+        var outputs = observeSubtitleSnapshot(at: date)
+        guard let target = resolveTarget(matching: nickname) else { return outputs }
+        let key = target.nickname
+        let wasOnMic = onMicTargets.contains(key)
+        let hadUnexpiredCooldown = lastSpeechAt[key].map {
+            max(0, date.timeIntervalSince($0)) < cooldownSeconds
+        } ?? false
+
+        lastSpeechAt[key] = date
+        onMicTargets.insert(key)
+        lastSeenOnMicAt[key] = date
+        let newState: TargetState
+        if isDegraded {
+            newState = .onMicUnverified
+        } else if wasOnMic && hadUnexpiredCooldown {
+            newState = states[key]?.isCoolingDown == true
+                ? .coolingDown(remaining: cooldownSeconds)
+                : .speaking
+        } else if states[key]?.isSpeaking == true || !hadUnexpiredCooldown {
+            newState = .speaking
+        } else {
+            newState = .coolingDown(remaining: cooldownSeconds)
+        }
+        guard states[key] != newState else { return outputs }
+        states[key] = newState
+        outputs.append(.stateChanged(targetNickname: key, state: newState))
+        return outputs
+    }
 
     /// 收到一条字幕事件。返回需要执行的动作。
     @discardableResult
@@ -136,13 +193,7 @@ final class MonitorEngine {
         let wasDegraded = isDegraded
 
         // 字幕可用性恢复
-        lastSubtitleAt = date
-        if wasDegraded {
-            isDegraded = false
-            outputs.append(.subtitleAvailabilityChanged(available: true))
-        }
-        subtitleEverAvailable = true
-
+        outputs.append(contentsOf: observeSubtitleSnapshot(at: date))
         // 匹配目标（含头像二次校验）
         guard let target = resolveTarget(matching: nickname) else { return outputs }
         let key = target.nickname
@@ -223,8 +274,8 @@ final class MonitorEngine {
                 onMicTargets.insert(key)
                 lastSeenOnMicAt[key] = date
 
-                // 上麦
-                let newState: TargetState = isDegraded ? .onMicUnverified : .onMicSilent
+                // 新麦位快照不能把仍活跃或正在冷却的目标重置成静音。
+                let newState = stateForTargetOnMic(key, at: date)
                 if states[key] != newState {
                     states[key] = newState
                     outputs.append(.stateChanged(targetNickname: key, state: newState))
@@ -262,16 +313,33 @@ final class MonitorEngine {
         var outputs: [Output] = []
 
         // 冷却推进
-        for (key, last) in lastSpeechAt {
-            let elapsed = date.timeIntervalSince(last)
+        for (key, last) in Array(lastSpeechAt) {
+            let elapsed = max(0, date.timeIntervalSince(last))
             if elapsed >= cooldownSeconds {
                 lastSpeechAt.removeValue(forKey: key)
-                if states[key]?.isCoolingDown == true {
-                    states[key] = .onMicSilent
-                    outputs.append(.stateChanged(targetNickname: key, state: .onMicSilent))
+                if states[key]?.isCoolingDown == true || states[key]?.isSpeaking == true {
+                    let newState: TargetState = isDegraded
+                        ? .onMicUnverified
+                        : (onMicTargets.contains(key) ? .onMicSilent : .offMic)
+                    if states[key] != newState {
+                        states[key] = newState
+                        outputs.append(.stateChanged(targetNickname: key, state: newState))
+                    }
                 }
-            } else if states[key]?.isCoolingDown == true {
-                states[key] = .coolingDown(remaining: cooldownSeconds - elapsed)
+            } else {
+                let currentState = states[key]
+                let nextState: TargetState?
+                if currentState?.isSpeaking == true && elapsed >= speakingWindow {
+                    nextState = .coolingDown(remaining: cooldownSeconds - elapsed)
+                } else if currentState?.isCoolingDown == true {
+                    nextState = .coolingDown(remaining: cooldownSeconds - elapsed)
+                } else {
+                    nextState = nil
+                }
+                if let nextState, currentState != nextState {
+                    states[key] = nextState
+                    outputs.append(.stateChanged(targetNickname: key, state: nextState))
+                }
             }
         }
 
@@ -301,16 +369,23 @@ final class MonitorEngine {
     /// 冷却剩余秒数
     func cooldownRemaining(for targetNickname: String, at date: Date = Date()) -> TimeInterval {
         guard let last = lastSpeechAt[targetNickname] else { return 0 }
-        let remaining = cooldownSeconds - date.timeIntervalSince(last)
+        let remaining = cooldownSeconds - max(0, date.timeIntervalSince(last))
         return remaining > 0 ? remaining : 0
     }
 
-    /// 某目标当前是否在麦上
-    func isOnMic(targetNickname: String) -> Bool {
-        onMicNicknames.contains { TargetMatcher.normalize(targetNickname) == $0 }
-    }
-
     // MARK: - 内部
+
+    private func stateForTargetOnMic(_ key: String, at date: Date) -> TargetState {
+        guard !isDegraded else { return .onMicUnverified }
+        guard let last = lastSpeechAt[key] else { return .onMicSilent }
+        let elapsed = max(0, date.timeIntervalSince(last))
+        if states[key]?.isCoolingDown == true && elapsed < cooldownSeconds {
+            return .coolingDown(remaining: cooldownSeconds - elapsed)
+        }
+        if elapsed < speakingWindow { return .speaking }
+        if elapsed < cooldownSeconds { return .coolingDown(remaining: cooldownSeconds - elapsed) }
+        return .onMicSilent
+    }
 
     /// 把一个昵称（可能是任意写法）解析成配置中的目标，并做头像二次校验。
     /// 头像不一致时返回 nil（同名不同人）。
@@ -319,7 +394,7 @@ final class MonitorEngine {
     /// 自动学习到的头像不能用于拒绝——抖音对部分麦位显示 `**` 占位符，
     /// 学到的是错误头像，用它拒绝会让目标永远匹配不上。
     private func resolveTarget(matching nickname: String) -> TargetConfig? {
-        guard let match = TargetMatcher.match(nickname: nickname, among: targets) else { return nil }
+        guard let match = targetIndex.match(nickname) else { return nil }
         let target = match.target
 
         let seat = seatAvatarHash[SubtitleDeduplicator.normalizeKey(nickname)]
@@ -332,8 +407,4 @@ final class MonitorEngine {
         return target
     }
 
-    /// 用归一化后的昵称反查目标（用于麦位快照）
-    private func targetForNormalized(_ normalized: String) -> TargetConfig? {
-        targets.first { SubtitleDeduplicator.normalizeKey($0.nickname) == normalized }
-    }
 }

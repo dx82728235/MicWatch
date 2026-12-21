@@ -189,25 +189,34 @@ final class RoomMonitor: NSObject {
             return trimmed
         }
 
-        // 链接：取最后一个路径段
-        if let url = URL(string: trimmed), let host = url.host, host.contains("douyin.com") {
+        // 链接：只接受抖音自身域名及其子域名，避免伪造后缀被放行。
+        if let url = URL(string: trimmed),
+           let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+           let host = url.host?.lowercased(),
+           host == "douyin.com" || host.hasSuffix(".douyin.com") {
             let last = url.path
                 .split(separator: "/")
                 .last
                 .map(String.init) ?? ""
-            if !last.isEmpty, last.allSatisfy({ $0.isNumber || $0.isLetter }) {
+            if isValidRoomIdentifier(last) {
                 return last
             }
             // 也可能房间号在查询参数里
             if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
                let value = components.queryItems?.first(where: { $0.name == "web_rid" || $0.name == "room_id" })?.value,
-               !value.isEmpty {
+               isValidRoomIdentifier(value) {
                 return value
             }
             return nil
         }
 
         return nil
+    }
+
+    private static func isValidRoomIdentifier(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+        }
     }
 
     // MARK: - 私有
@@ -474,10 +483,7 @@ extension RoomMonitor: WKScriptMessageHandler {
                 }
             }
             lastHeartbeatAt = Date()
-            onEvent?(.subtitles(SubtitleSnapshot(
-                lines: lines,
-                isNewSet: body["isNewSet"] as? Bool ?? false
-            )))
+            onEvent?(.subtitles(SubtitleSnapshot(lines: lines)))
 
         case "seats":
             var seats: [SeatSnapshot] = []

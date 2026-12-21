@@ -46,13 +46,6 @@ struct CollapsibleHeader: View {
 }
 
 /// 折叠区块容器。折叠时不渲染内容，省去布局开销。
-///
-/// 用法：
-/// ```swift
-/// CollapsibleSection(title: "实时字幕", isCollapsed: c, onToggle: t) {
-///     SubtitleFeedView()
-/// }
-/// ```
 struct CollapsibleSection<Content: View>: View {
     let title: String
     var count: String?

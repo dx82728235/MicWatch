@@ -1,262 +1,176 @@
 import SwiftUI
 import AppKit
 
-/// 头像图片加载器（带内存缓存 + 按 URL 精确通知）。
-///
-/// 麦位头像来自抖音 CDN，直接用 `AsyncImage` 会有两个问题：
-/// 1. 每次视图刷新都会重新发起请求（麦位快照是高频的）
-/// 2. 没有占位态，图片加载期间是空白方块
-///
-/// 这里做一层简单缓存：同一个 URL 只下载一次，下载中显示昵称首字占位。
-///
-/// 关键：下载完成后必须**通知界面刷新**，否则图片永远停留在占位符。
-///
-/// ## 为什么用「按 URL 的版本号」而不是全局版本号
-///
-/// 早期实现用一个全局 `revision` 计数，任一头像下载完成就让**所有**头像视图重算。
-/// 麦位有 9 个时，一次下载引发 9 次无谓重算；
-/// 反复展开/折叠麦位区块时会被放大，界面明显卡顿。
-/// 改成按 URL 记录版本号后，只重算真正受影响的那一个头像。
-final class AvatarLoader: ObservableObject {
+/// 每个 URL 只允许一个下载。视图持有自己的结果，其他头像完成时不会广播刷新。
+@MainActor final class AvatarLoader {
     static let shared = AvatarLoader()
-
-    /// 每个 URL 的版本号。下载完成后对应 URL 的版本号 +1。
-    @Published private var revisions: [String: Int] = [:]
-
     private let cache = NSCache<NSURL, NSImage>()
-    private var inFlight: Set<String> = []
-    private let lock = NSLock()
+    private var requests: [URL: Task<NSImage?, Never>] = [:]
+    private let fetch: (URL) async -> NSImage?
 
-    private init() {
+    init(fetch: @escaping (URL) async -> NSImage? = { url in
+        guard let (data, response) = try? await URLSession.shared.data(from: url),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+        return NSImage(data: data)
+    }) {
+        self.fetch = fetch
         cache.countLimit = 100
     }
 
-    /// 取缓存里的头像。没有则返回 nil 并触发下载。
-    func cachedImage(for url: URL) -> NSImage? {
-        cache.object(forKey: url as NSURL)
-    }
+    func cachedImage(for url: URL) -> NSImage? { cache.object(forKey: url as NSURL) }
 
-    /// 取指定 URL 的版本号（视图用它建立订阅关系）
-    func revision(for url: URL) -> Int {
-        revisions[url.absoluteString] ?? 0
-    }
-
-    /// 下载头像
-    func load(_ url: URL) {
-        lock.lock()
-        if inFlight.contains(url.absoluteString) {
-            lock.unlock()
-            return
-        }
-        inFlight.insert(url.absoluteString)
-        lock.unlock()
-
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            var image: NSImage?
-            if let data {
-                image = NSImage(data: data)
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.lock.lock()
-                self.inFlight.remove(url.absoluteString)
-                self.lock.unlock()
-                if let image {
-                    self.cache.setObject(image, forKey: url as NSURL)
-                }
-                // 只通知这一个 URL 的订阅者（失败也要通知，否则占位符不会重试）
-                self.revisions[url.absoluteString, default: 0] += 1
-            }
-        }.resume()
+    func image(for url: URL) async -> NSImage? {
+        if let image = cachedImage(for: url) { return image }
+        if let request = requests[url] { return await request.value }
+        let request = Task { await fetch(url) }
+        requests[url] = request
+        let result = await request.value
+        requests[url] = nil
+        if let result { cache.setObject(result, forKey: url as NSURL) }
+        return result
     }
 }
 
-/// 头像视图。有缓存显示图片，无缓存显示首字占位并后台加载。
-struct AvatarView: View {
-    let nickname: String
-    let urlString: String
-    var size: CGFloat = 30
-    /// 说话高亮的描边颜色
-    var ringColor: Color?
-    /// 关注对象的标记色
-    var isFollowed: Bool = false
-    /// 昵称被平台脱敏的麦位：头像弱化显示
-    var isDimmed: Bool = false
+/// 麦位跟随直播间排列。字幕从上向下追加，语音识别修订只更新原行。
+struct RoomConversationView: View {
+    let mainSeat: AppState.SeatInfo?
+    let grid: [AppState.SeatInfo]
+    let visibleEntries: ArraySlice<AppState.FeedEntry>
+    let available: Bool
 
-    /// 订阅加载器的版本号，下载完成后自动刷新
-    @ObservedObject private var loader = AvatarLoader.shared
+    init(seats: [AppState.SeatInfo], entries: [AppState.FeedEntry], available: Bool) {
+        mainSeat = seats.first
+        grid = Array(seats.dropFirst())
+        visibleEntries = entries.suffix(2)
+        self.available = available
+    }
 
     var body: some View {
-        ZStack {
-            // 读取当前 URL 的版本号建立订阅关系：
-            // 该头像下载完成后版本号变化，触发这个视图重算，显示真实头像。
-            if cachedImage != nil {
-                Image(nsImage: cachedImage!)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-            } else {
-                Circle()
-                    .fill(Color.secondary.opacity(0.14))
-                    .overlay {
-                        Text(SubtitleParser.initial(for: nickname))
-                            .font(.system(size: size * 0.4, weight: .medium))
-                            .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if let mainSeat {
+                    SeatCell(seat: mainSeat, featured: true, available: available)
+                }
+                subtitles
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 114) // 参考图高 228 px，Retina 2×。
+            .background(.white.opacity(0.055))
+            if !grid.isEmpty {
+                SeatGridView(seats: grid, available: available)
+                    .padding(.vertical, 13)
+            }
+        }
+        .background(LinearGradient(colors: [Color(red: 0.05, green: 0.08, blue: 0.19),
+                                            Color(red: 0.10, green: 0.14, blue: 0.31),
+                                            Color(red: 0.07, green: 0.09, blue: 0.22)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 10)
+    }
+
+    @ViewBuilder
+    private var subtitles: some View {
+        if visibleEntries.isEmpty || !available {
+            Text(available ? (mainSeat == nil ? "等待麦位和字幕…" : "等待发言…") : "字幕暂停，正在检测麦位")
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.8))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(visibleEntries) { item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: item.nickname + "：")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(item.isTarget ? Color.cyan : .white.opacity(0.66))
+                            .lineLimit(1)
+                        Text(verbatim: item.body)
+                            .font(.system(size: 11.5, weight: item.isCurrent ? .medium : .regular))
+                            .foregroundStyle(.white.opacity(item.isCurrent ? 1 : 0.84))
+                            .lineLimit(2)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 47, alignment: .topLeading)
+                    .help("\(item.nickname)：\(item.body)")
+                    .accessibilityElement(children: .combine)
+                }
             }
-        }
-        .frame(width: size, height: size)
-        .clipShape(Circle())
-        .opacity(isDimmed ? 0.45 : 1.0)
-        .overlay {
-            if let ringColor {
-                Circle().stroke(ringColor, lineWidth: 2)
-            } else if isFollowed {
-                Circle().stroke(Theme.Palette.info.opacity(0.7), lineWidth: 1.5)
-            }
-        }
-        .onAppear(perform: loadIfNeeded)
-        .onChange(of: urlString) { _ in loadIfNeeded() }
-    }
-
-    private var cachedImage: NSImage? {
-        guard let url = URL(string: urlString), !urlString.isEmpty else { return nil }
-        // 读取版本号建立订阅：这个 URL 的图片下载完成后才会触发重算。
-        _ = loader.revision(for: url)
-        return AvatarLoader.shared.cachedImage(for: url)
-    }
-
-    private func loadIfNeeded() {
-        guard let url = URL(string: urlString), !urlString.isEmpty else { return }
-        if AvatarLoader.shared.cachedImage(for: url) == nil {
-            AvatarLoader.shared.load(url)
+            .frame(height: 99, alignment: .topLeading)
         }
     }
 }
 
-/// 麦位网格：按直播间顺序展示当前在麦上的人。
-///
-/// ## 排布规则
-///
-/// 与直播间的实际布局一致（实测麦位坐标）：
-/// ```
-/// 第 1 排（y=110）：1 个大麦位（107×170）—— 主播
-/// 第 2 排（y=280）：4 个（74×163）
-/// 第 3 排（y=443）：4 个（74×163）
-/// ```
-/// 即**第一个（主播位）独自占一排**，其余每排 4 个。
-/// 主播的麦位在直播间里更大更显眼，这里保持同样的层级。
-///
-/// - 头像在上、名字在下
-/// - 正在说话的人高亮（红色描边 + 轻微放大）
-/// - 我关注的人有蓝色描边
-/// - 昵称被平台脱敏的麦位显示 `**`，与直播间所见一致
-///
-/// 用固定行结构的 `HStack` 而不是 `LazyVGrid`：
-/// `LazyVGrid` 在非滚动容器里只会渲染可见部分（实测 9 个麦位只画出 2 个）。
+/// 固定列宽且末排沿左边对齐。使用非惰性行，展开后立即呈现每个麦位。
 struct SeatGridView: View {
     let seats: [AppState.SeatInfo]
+    let available: Bool
+    static let columns = 4
+    static let spacing: CGFloat = 6
+    static let cellWidth = floor((Theme.panelWidth - 28 - 3 * spacing) / CGFloat(columns))
 
-    /// 主播位（第一个）独占一行
-    private var hostSeat: AppState.SeatInfo? {
-        seats.first
+    var rows: [ArraySlice<AppState.SeatInfo>] {
+        stride(from: 0, to: seats.count, by: Self.columns).map {
+            seats[$0..<min($0 + Self.columns, seats.count)]
+        }
     }
 
-    /// 其余麦位，每排 4 个（与直播间实测布局一致）
-    private let perRow = 4
-    /// 单元格间距
-    private let spacing: CGFloat = 6
-
-    /// 单元格宽度：面板 344pt 减去左右各 14pt 内边距 = 316pt 可用，
-    /// 4 个格子 + 3 个 6pt 间距 = 316pt，正好铺满。
-    ///
-    /// 之前用 76pt：4×76 + 3×6 = 322pt，**超出 6pt**。
-    /// 超出的部分让外层 ScrollView 出现横向滚动条，
-    /// 面板随之被撑宽，展开时整个版式错位。
-    static let cellWidth: CGFloat = 74
-    /// 主播格宽度：与普通格同宽，保证列对齐。
-    /// 头像更大（38 vs 30）来体现层级，不靠格子宽度。
-    static let hostCellWidth: CGFloat = 74
-
     var body: some View {
-        if seats.isEmpty {
-            Text("麦位名单读取中…")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 4)
-        } else {
-            VStack(spacing: 8) {
-                // 第 1 排：主播位独自占一排
-                if let hostSeat {
-                    HStack(spacing: spacing) {
-                        SeatCell(seat: hostSeat, isHost: true)
-                        // 用固定宽度的占位块补齐，让主播位与下面各行的列对齐
-                        ForEach(0..<(perRow - 1), id: \.self) { _ in
-                            Color.clear.frame(width: Self.cellWidth)
-                        }
-                    }
-                }
-                // 第 2 排起：其余麦位每排 4 个
-                ForEach(Array(otherRows.enumerated()), id: \.offset) { _, row in
-                    HStack(spacing: spacing) {
-                        ForEach(row) { seat in
-                            SeatCell(seat: seat)
-                        }
-                        // 补齐空位，保证每行严格对齐（用固定宽度而非 Spacer）
-                        if row.count < perRow {
-                            ForEach(0..<(perRow - row.count), id: \.self) { _ in
-                                Color.clear.frame(width: Self.cellWidth)
-                            }
-                        }
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: Self.spacing) {
+                    ForEach(row) { seat in
+                        SeatCell(seat: seat, available: available)
                     }
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 4)
         }
-    }
-
-    /// 除主播位外的麦位，按每排人数切分
-    private var otherRows: [[AppState.SeatInfo]] {
-        let others = Array(seats.dropFirst())
-        return stride(from: 0, to: others.count, by: perRow).map {
-            Array(others[$0..<min($0 + perRow, others.count)])
-        }
+        .frame(width: Self.cellWidth * 4 + Self.spacing * 3, alignment: .leading)
     }
 }
 
-/// 单个麦位单元格。
-struct SeatCell: View {
+private struct SeatCell: View {
     let seat: AppState.SeatInfo
-    /// 是否是主播位（第一个麦位，直播间里更大更显眼）
-    var isHost: Bool = false
-
-    /// 头像尺寸：主播位比其他人略大，与直播间的层级一致
-    private var avatarSize: CGFloat { isHost ? 38 : 30 }
+    var featured = false
+    let available: Bool
+    @State private var loaded: (url: URL, image: NSImage)?
 
     var body: some View {
-        VStack(spacing: 3) {
-            AvatarView(
-                nickname: seat.isMasked ? "*" : seat.nickname,
-                urlString: seat.avatarURL,
-                size: avatarSize,
-                ringColor: seat.isSpeaking ? Theme.Palette.danger : nil,
-                isFollowed: seat.isFollowed,
-                isDimmed: seat.isMasked
-            )
-            .scaleEffect(seat.isSpeaking ? 1.12 : 1.0)
-            .animation(.easeOut(duration: 0.15), value: seat.isSpeaking)
-
-            Text(seat.isMasked ? "**" : seat.nickname)
-                .font(.system(size: 9, weight: isHost ? .medium : .regular))
-                .foregroundStyle(seat.isSpeaking ? Theme.Palette.danger : .secondary)
-                // 顺序很关键：**先限宽，再截断**。
-                // 反过来写（先 lineLimit 后 frame）时 lineLimit 拿不到宽度限制，
-                // 不会真的截断，长昵称就会溢出格子、盖到面板外面。
-                .frame(maxWidth: .infinity)
+        let masked = seat.isMasked
+        let name = masked ? "**" : seat.nickname
+        let size: CGFloat = featured ? 68 : 46
+        let speaking = available && seat.isSpeaking
+        let followed = seat.isFollowed
+        let url = URL(string: seat.avatarURL).flatMap { ["https", "http"].contains($0.scheme?.lowercased()) ? $0 : nil }
+        VStack(spacing: 6) {
+            ZStack {
+                if let url, let image = loaded?.url == url ? loaded?.image : AvatarLoader.shared.cachedImage(for: url) {
+                    Image(nsImage: image).resizable().scaledToFill()
+                } else {
+                    Circle().fill(.white.opacity(0.12))
+                        .overlay(Text(SubtitleParser.initial(for: name)).font(.system(size: size * 0.38, weight: .medium)))
+                }
+            }
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(speaking ? Theme.Palette.danger : followed ? .cyan : Color(red: 0.90, green: 0.78, blue: 0.49),
+                                     lineWidth: speaking || followed ? 2 : 1))
+            .opacity(masked ? 0.48 : 1)
+            .task(id: url) {
+                guard let url else { loaded = nil; return }
+                guard let image = await AvatarLoader.shared.image(for: url), !Task.isCancelled else { return }
+                loaded = (url, image)
+            }
+            Text(verbatim: name)
+                .font(.system(size: featured ? 12 : 10.5, weight: featured ? .medium : .regular))
+                .foregroundStyle(followed ? Color.cyan : .white)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
-        .frame(width: isHost ? SeatGridView.hostCellWidth : SeatGridView.cellWidth)
-        .help(seat.isMasked ? "该麦位昵称已被平台脱敏" : seat.nickname)
+        .foregroundStyle(.white)
+        .frame(width: featured ? 84 : SeatGridView.cellWidth)
+        .help(masked ? "该麦位昵称已被平台脱敏" : name)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name + (speaking ? "，正在说话" : "") + (followed ? "，已关注" : ""))
     }
 }
