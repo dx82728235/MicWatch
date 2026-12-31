@@ -3,7 +3,7 @@
 macOS 菜单栏应用。监听抖音语音聊天室，**当指定的人上麦并开始出声时**发送通知。
 
 视觉规范见 [DESIGN-UI.md](DESIGN-UI.md)。
-版本更新见 [CHANGELOG.md](CHANGELOG.md)。当前新版本为 **1.1.0**，支持 Intel Mac（x86_64）和 macOS 13 及以上版本。
+版本更新见 [CHANGELOG.md](CHANGELOG.md)。当前版本为 **1.2.0**，支持 Intel Mac（x86_64）和 macOS 13 及以上版本。
 
 ---
 
