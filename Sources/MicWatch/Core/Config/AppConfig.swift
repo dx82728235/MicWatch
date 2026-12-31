@@ -72,8 +72,10 @@ struct AppConfig: Codable, Equatable {
     var cooldownSeconds: Int
     /// 字幕不可用时是否降级为「只报上麦」
     var allowDegradedMode: Bool
-    /// 静音开关：打开后不再发送任何通知（仍继续监测）
+    /// 是否关闭直播间播放的声音
     var muted: Bool
+    /// 关注的人开始说话时是否自动恢复直播间声音
+    var autoUnmuteEnabled: Bool
     /// 免打扰时段：每小时的第 `quietPeriodStartMinute` 分到下个小时的第 `quietPeriodEndMinute` 分之间不通知
     var quietPeriodStartMinute: Int
     var quietPeriodEndMinute: Int
@@ -91,6 +93,7 @@ struct AppConfig: Codable, Equatable {
         cooldownSeconds: Int = 120,
         allowDegradedMode: Bool = true,
         muted: Bool = false,
+        autoUnmuteEnabled: Bool = false,
         quietPeriodStartMinute: Int = 58,
         quietPeriodEndMinute: Int = 1,
         quietPeriodEnabled: Bool = true,
@@ -102,6 +105,7 @@ struct AppConfig: Codable, Equatable {
         self.cooldownSeconds = cooldownSeconds
         self.allowDegradedMode = allowDegradedMode
         self.muted = muted
+        self.autoUnmuteEnabled = autoUnmuteEnabled
         self.quietPeriodStartMinute = quietPeriodStartMinute
         self.quietPeriodEndMinute = quietPeriodEndMinute
         self.quietPeriodEnabled = quietPeriodEnabled
@@ -182,6 +186,7 @@ extension AppConfig {
         case cooldownSeconds
         case allowDegradedMode
         case muted
+        case autoUnmuteEnabled
         case quietPeriodStartMinute
         case quietPeriodEndMinute
         case quietPeriodEnabled
@@ -196,6 +201,7 @@ extension AppConfig {
         cooldownSeconds = try container.decodeIfPresent(Int.self, forKey: .cooldownSeconds) ?? 120
         allowDegradedMode = try container.decodeIfPresent(Bool.self, forKey: .allowDegradedMode) ?? true
         muted = try container.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        autoUnmuteEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoUnmuteEnabled) ?? false
         quietPeriodStartMinute = try container.decodeIfPresent(Int.self, forKey: .quietPeriodStartMinute) ?? 58
         quietPeriodEndMinute = try container.decodeIfPresent(Int.self, forKey: .quietPeriodEndMinute) ?? 1
         quietPeriodEnabled = try container.decodeIfPresent(Bool.self, forKey: .quietPeriodEnabled) ?? true

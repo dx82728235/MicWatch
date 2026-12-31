@@ -73,6 +73,16 @@ struct MenuPanelView: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxHeight: maxHeight)
             Divider().opacity(0.6)
+            Toggle("关注的人开口时自动取消静音", isOn: Binding(
+                get: { state.autoUnmuteEnabled },
+                set: { state.setAutoUnmuteEnabled($0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .font(.system(size: 12))
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .help("恢复当前直播间声音，发言结束后保持播放")
             PanelFooterView()
         }
         // 整个面板不超过屏幕可用高度，

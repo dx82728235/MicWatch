@@ -317,6 +317,7 @@ final class ConfigCompatibilityTests: XCTestCase {
         XCTAssertEqual(config.rooms[0].targets[0].nickname, "阿岩")
         // 新字段应有默认值
         XCTAssertFalse(config.muted)
+        XCTAssertFalse(config.autoUnmuteEnabled)
         XCTAssertTrue(config.quietPeriodEnabled)
         XCTAssertEqual(config.quietPeriodStartMinute, 58)
         XCTAssertEqual(config.quietPeriodEndMinute, 1)

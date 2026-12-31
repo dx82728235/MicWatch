@@ -42,6 +42,8 @@ final class MonitorEngine {
     private(set) var states: [String: TargetState] = [:]
     /// 目标昵称 → 最后一次出声时间（用于冷却）
     private var lastSpeechAt: [String: Date] = [:]
+    /// 最近一次实际观察到的发言活动，独立于通知冷却。
+    private var lastLiveActivityAt: [String: Date] = [:]
     /// 归一化昵称 → 麦位头像 hash（来自最近一次麦位快照）
     private var seatAvatarHash: [String: String] = [:]
     /// 目标昵称 → 已记住的头像 hash
@@ -69,6 +71,8 @@ final class MonitorEngine {
 
     /// 事件输出
     enum Output {
+        /// 关注的人在发言间隔后开始说话。
+        case targetStartedSpeaking
         /// 某人开始说话，应发通知
         case notify(targetNickname: String)
         /// 某人上麦了（仅降级模式下产出）
@@ -89,6 +93,7 @@ final class MonitorEngine {
         targetIndex = TargetMatcher.Index(newTargets)
         states.removeAll()
         lastSpeechAt.removeAll()
+        lastLiveActivityAt.removeAll()
         seatAvatarHash.removeAll()
         onMicNicknames.removeAll()
         onMicTargets.removeAll()
@@ -111,6 +116,7 @@ final class MonitorEngine {
         for nickname in removed {
             states.removeValue(forKey: nickname)
             lastSpeechAt.removeValue(forKey: nickname)
+            lastLiveActivityAt.removeValue(forKey: nickname)
             learnedAvatarHash.removeValue(forKey: nickname)
             lastSeenOnMicAt.removeValue(forKey: nickname)
             onMicTargets.remove(nickname)
@@ -157,6 +163,7 @@ final class MonitorEngine {
         var outputs = observeSubtitleSnapshot(at: date)
         guard let target = resolveTarget(matching: nickname) else { return outputs }
         let key = target.nickname
+        lastLiveActivityAt[key] = date
         let wasOnMic = onMicTargets.contains(key)
         let hadUnexpiredCooldown = lastSpeechAt[key].map {
             max(0, date.timeIntervalSince($0)) < cooldownSeconds
@@ -185,7 +192,7 @@ final class MonitorEngine {
 
     /// 收到一条字幕事件。返回需要执行的动作。
     @discardableResult
-    func handleSubtitle(nickname: String, at date: Date = Date()) -> [Output] {
+    func handleSubtitle(nickname: String, isLive: Bool = true, at date: Date = Date()) -> [Output] {
         var outputs: [Output] = []
 
         // 降级判定必须基于**收到这条字幕之前**的状态。
@@ -197,6 +204,13 @@ final class MonitorEngine {
         // 匹配目标（含头像二次校验）
         guard let target = resolveTarget(matching: nickname) else { return outputs }
         let key = target.nickname
+
+        if isLive {
+            let lastActivity = lastLiveActivityAt.updateValue(date, forKey: key)
+            if lastActivity.map({ date.timeIntervalSince($0) >= speakingWindow }) ?? true {
+                outputs.append(.targetStartedSpeaking)
+            }
+        }
 
         // 他开口了 → 这是他还在麦上的直接证据。
         // 不能只靠麦位快照判断在麦：启动瞬间可能人先开口、快照后到。
@@ -296,6 +310,7 @@ final class MonitorEngine {
             onMicTargets.remove(key)
             lastSeenOnMicAt.removeValue(forKey: key)
             lastSpeechAt.removeValue(forKey: key)
+            lastLiveActivityAt.removeValue(forKey: key)
             degradedNotifiedTargets.remove(key)
             if states[key] != .offMic {
                 states[key] = .offMic

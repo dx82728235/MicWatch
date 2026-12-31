@@ -36,6 +36,7 @@ import Foundation
 final class SpeakerTracker {
     /// 一次发言事件
     struct SpeechEvent {
+        let lineID: Int
         let nickname: String
         let body: String
         let timestamp: Date
@@ -93,7 +94,7 @@ final class SpeakerTracker {
                 if activityKeys.insert(SubtitleDeduplicator.normalizeKey(line.nickname)).inserted {
                     lastActivitySpeakers.append(line.nickname)
                 }
-                events.append(SpeechEvent(nickname: line.nickname, body: line.body, timestamp: date))
+                events.append(SpeechEvent(lineID: line.id, nickname: line.nickname, body: line.body, timestamp: date))
             } else {
                 // 已存在的行 → 同一句的增长或 ASR 修订，不是新发言
                 bodyByLine[line.id] = line.body

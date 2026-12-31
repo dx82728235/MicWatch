@@ -322,6 +322,7 @@ final class AppState: ObservableObject {
 
         case .subtitles(let snapshot):
             guard !speakerTracker.isDuplicate(snapshot) else { return }
+            let isFirstSnapshot = lastSubtitleSnapshot == nil
             lastSubtitleSnapshot = snapshot
             // 实时字幕流：直接用容器里的完整行，与直播间显示一致
             refreshFeed(from: snapshot)
@@ -329,7 +330,9 @@ final class AppState: ObservableObject {
             // 判定谁「开始说话了」
             let speeches = speakerTracker.process(snapshot, at: date)
             for speech in speeches {
-                apply(engine.handleSubtitle(nickname: speech.nickname, at: date), at: date)
+                // 第一批字幕会带上历史行。只将最新一行视为可能的实时发言。
+                let isLive = !isFirstSnapshot || speech.lineID == snapshot.currentSpeaker?.id
+                apply(engine.handleSubtitle(nickname: speech.nickname, isLive: isLive, at: date), at: date)
             }
             // 字幕变化即证明 ASR 通道仍工作，即使这只是已有行的增长或修订。
             apply(engine.observeSubtitleSnapshot(at: date), at: date)
@@ -415,6 +418,9 @@ final class AppState: ObservableObject {
     private func apply(_ outputs: [MonitorEngine.Output], at date: Date = Date()) {
         for output in outputs {
             switch output {
+            case .targetStartedSpeaking:
+                if autoUnmuteEnabled && muted { setMuted(false) }
+
             case .notify(let targetNickname):
                 sendNotification(for: targetNickname, unverified: false)
                 appendEvent(nickname: targetNickname, unverified: false, at: date)
@@ -532,11 +538,23 @@ final class AppState: ObservableObject {
     ///
     /// 「不发送通知」是另一件事，由免打扰时段负责，两者互不干扰。
     func toggleMute() {
-        config.muted.toggle()
-        muted = config.muted
+        setMuted(!muted)
+    }
+
+    private func setMuted(_ muted: Bool) {
+        config.muted = muted
+        self.muted = muted
         monitor.setMuted(muted)
         persistConfig()
         Log.shared.info("app.mute", ["muted": muted])
+    }
+
+    var autoUnmuteEnabled: Bool { config.autoUnmuteEnabled }
+
+    func setAutoUnmuteEnabled(_ enabled: Bool) {
+        guard autoUnmuteEnabled != enabled else { return }
+        config.autoUnmuteEnabled = enabled
+        persistConfig()
     }
 
     /// 切换免打扰时段
