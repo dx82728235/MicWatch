@@ -82,7 +82,7 @@ struct MenuPanelView: View {
             .font(.system(size: 12))
             .padding(.horizontal, 14)
             .padding(.top, 8)
-            .help("恢复当前直播间声音，发言结束后保持播放")
+            .help("免打扰期间暂停自动取消静音。同一人连续 2 分钟没有字幕活动后，再次开口才能重新触发。")
             PanelFooterView()
         }
         // 整个面板不超过屏幕可用高度，
@@ -468,7 +468,7 @@ struct MutedBannerView: View {
         HStack(spacing: 6) {
             Image(systemName: "speaker.slash.fill")
                 .font(.system(size: 11))
-            Text("已静音 · 直播间声音已关闭，通知照常")
+            Text("已静音 · 直播间声音已关闭")
                 .font(.system(size: 12, weight: .medium))
         }
         .foregroundStyle(Theme.Palette.warning)
@@ -487,7 +487,7 @@ struct QuietPeriodBannerView: View {
         HStack(spacing: 6) {
             Image(systemName: "moon.zzz.fill")
                 .font(.system(size: 11))
-            Text("免打扰时段 · 暂不发送通知")
+            Text("免打扰时段 · 暂停通知和自动取消静音")
                 .font(.system(size: 12))
         }
         .foregroundStyle(.secondary)

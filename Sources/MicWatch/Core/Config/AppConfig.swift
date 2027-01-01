@@ -76,7 +76,7 @@ struct AppConfig: Codable, Equatable {
     var muted: Bool
     /// 关注的人开始说话时是否自动恢复直播间声音
     var autoUnmuteEnabled: Bool
-    /// 免打扰时段：每小时的第 `quietPeriodStartMinute` 分到下个小时的第 `quietPeriodEndMinute` 分之间不通知
+    /// 免打扰时段内暂停通知和自动取消静音。
     var quietPeriodStartMinute: Int
     var quietPeriodEndMinute: Int
     /// 免打扰时段是否启用
@@ -155,7 +155,7 @@ struct AppConfig: Codable, Equatable {
     ///
     /// 规则：每小时的第 `quietPeriodStartMinute` 分（含）到下个小时的第
     /// `quietPeriodEndMinute` 分（含）之间为免打扰时段。
-    /// 默认 58 → 1，即每小时 58、59、00、01 这四分钟不通知。
+    /// 默认 58 → 1，包含每小时的 58、59、00、01 四分钟。
     ///
     /// 跨小时的判断：起始分 > 结束分时，时段跨越了小时边界。
     func isInQuietPeriod(at date: Date = Date(), calendar: Calendar = .current) -> Bool {

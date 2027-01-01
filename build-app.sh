@@ -25,8 +25,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="MicWatch"
 BUNDLE_ID="com.micwatch.app"
-APP_VERSION="${APP_VERSION:-1.2.0}"
-APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-3}"
+APP_VERSION="${APP_VERSION:-1.2.1}"
+APP_BUILD_NUMBER="${APP_BUILD_NUMBER:-4}"
 BUILD_DIR="$ROOT/build"
 APP_WORK="$(mktemp -d /private/tmp/micwatch-app.XXXXXXXX)"
 trap 'rm -rf "$APP_WORK"' EXIT

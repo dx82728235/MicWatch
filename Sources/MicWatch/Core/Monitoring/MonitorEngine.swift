@@ -27,6 +27,8 @@ enum TargetState: Equatable {
 /// - 他下麦 → 立即清零，下次上麦说话必通知
 final class MonitorEngine {
     private let speakingWindow: TimeInterval = 3
+    /// 同一人再次触发自动取消静音前，必须连续多久没有字幕活动。
+    private let autoUnmuteSilenceInterval: TimeInterval = 120
     /// 冷却时长（秒）
     var cooldownSeconds: TimeInterval = 120
     /// 是否允许降级模式
@@ -71,7 +73,7 @@ final class MonitorEngine {
 
     /// 事件输出
     enum Output {
-        /// 关注的人在发言间隔后开始说话。
+        /// 关注的人首次开口，或静默满两分钟后再次开口。
         case targetStartedSpeaking
         /// 某人开始说话，应发通知
         case notify(targetNickname: String)
@@ -207,7 +209,7 @@ final class MonitorEngine {
 
         if isLive {
             let lastActivity = lastLiveActivityAt.updateValue(date, forKey: key)
-            if lastActivity.map({ date.timeIntervalSince($0) >= speakingWindow }) ?? true {
+            if lastActivity.map({ date.timeIntervalSince($0) >= autoUnmuteSilenceInterval }) ?? true {
                 outputs.append(.targetStartedSpeaking)
             }
         }
@@ -309,8 +311,8 @@ final class MonitorEngine {
 
             onMicTargets.remove(key)
             lastSeenOnMicAt.removeValue(forKey: key)
+            // 下麦只清除通知冷却，自动取消静音仍从此人最后一次字幕活动计时。
             lastSpeechAt.removeValue(forKey: key)
-            lastLiveActivityAt.removeValue(forKey: key)
             degradedNotifiedTargets.remove(key)
             if states[key] != .offMic {
                 states[key] = .offMic

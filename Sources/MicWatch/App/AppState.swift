@@ -111,7 +111,7 @@ final class AppState: ObservableObject {
     /// 界面要等下一次别的 `@Published` 变化才顺带刷新，看起来像「偶尔卡住」。
     @Published private var config: AppConfig = AppConfig()
     private let monitor = RoomMonitor()
-    private let notifier = Notifier()
+    private let notifier: SpeakingNotifier
     private let engine = MonitorEngine()
     private let speakerTracker = SpeakerTracker()
 
@@ -127,8 +127,9 @@ final class AppState: ObservableObject {
     /// 上一次写心跳日志的时刻。心跳每 5 秒一条，全量落盘会把排查时间线冲掉。
     private var lastHeartbeatLogAt = Date.distantPast
 
-    init(configStore: ConfigStore = ConfigStore()) {
+    init(configStore: ConfigStore = ConfigStore(), notifier: SpeakingNotifier = Notifier()) {
         self.configStore = configStore
+        self.notifier = notifier
 
         monitor.onEvent = { [weak self] event in
             Task { @MainActor in self?.handle(event) }
@@ -415,11 +416,14 @@ final class AppState: ObservableObject {
         seats = updatedSeats
     }
 
-    private func apply(_ outputs: [MonitorEngine.Output], at date: Date = Date()) {
+    private func apply(_ outputs: [MonitorEngine.Output], at date: Date) {
+        guard !outputs.isEmpty else { return }
+        // 跨分钟时，发言或上麦事件可能先于下一次定时刷新到达。
+        refreshQuietPeriod(at: date)
         for output in outputs {
             switch output {
             case .targetStartedSpeaking:
-                if autoUnmuteEnabled && muted { setMuted(false) }
+                if autoUnmuteEnabled && muted && !inQuietPeriod { setMuted(false) }
 
             case .notify(let targetNickname):
                 sendNotification(for: targetNickname, unverified: false)
@@ -506,15 +510,19 @@ final class AppState: ObservableObject {
         }
     }
 
-    func tick(at date: Date = Date()) {
-        let outputs = engine.tick(at: date)
-        if !outputs.isEmpty {
-            apply(outputs, at: date)
-        }
-        // 免打扰时段是按分钟变化的，需要定时刷新状态
+    private func refreshQuietPeriod(at date: Date) {
         let quiet = config.isInQuietPeriod(at: date)
         if quiet != inQuietPeriod {
             inQuietPeriod = quiet
+        }
+    }
+
+    func tick(at date: Date = Date()) {
+        let outputs = engine.tick(at: date)
+        if outputs.isEmpty {
+            refreshQuietPeriod(at: date)
+        } else {
+            apply(outputs, at: date)
         }
         // 冷却倒计时需要秒级刷新 UI
         if engine.targets.contains(where: { engine.cooldownRemaining(for: $0.nickname) > 0 }) {
@@ -536,7 +544,7 @@ final class AppState: ObservableObject {
     /// 麦克风检测完全依赖抖音服务端下发的 ASR 字幕，与本地音频无关，
     /// 所以关掉声音不会影响任何检测与通知能力（实测静音后视频仍在推进）。
     ///
-    /// 「不发送通知」是另一件事，由免打扰时段负责，两者互不干扰。
+    /// 免打扰暂停通知与自动取消静音，用户仍可随时手动切换。
     func toggleMute() {
         setMuted(!muted)
     }

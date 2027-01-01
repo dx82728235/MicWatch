@@ -2,6 +2,12 @@ import Foundation
 import UserNotifications
 import AppKit
 
+protocol SpeakingNotifier {
+    var channel: Notifier.Channel { get }
+    @discardableResult func requestAuthorization() async -> Bool
+    func notifySpeaking(nickname: String, roomTitle: String, roomId: String, unverified: Bool)
+}
+
 /// 通知发送器（双通道）。
 ///
 /// **为什么是双通道**：`UNUserNotificationCenter` 要求 App 有开发者签名才能授权。
@@ -18,7 +24,7 @@ import AppKit
 /// - 标题：`昵称 开始说话`
 /// - 副行：`房间名 · 语音房`
 /// - **不携带字幕内容**
-final class Notifier {
+final class Notifier: SpeakingNotifier {
     /// 通知中心。
     ///
     /// 必须**惰性获取**：`UNUserNotificationCenter.current()` 在没有 bundle identifier
